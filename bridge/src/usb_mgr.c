@@ -185,7 +185,12 @@ static bool read_file_trim(const char *path, char *out, size_t out_sz) {
     FILE *f = fopen(path, "r");
     if (!f) return false;
     size_t n = fread(out, 1, out_sz - 1, f);
+    bool ok = !ferror(f);
     fclose(f);
+    if (!ok) {
+        out[0] = '\0';
+        return false;
+    }
     out[n] = '\0';
     while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r' ||
                      out[n - 1] == ' '  || out[n - 1] == '\t')) {
@@ -697,6 +702,13 @@ static bool ffs_is_ready(const usb_mgr_t *mgr, const char *name) {
     return access(p, F_OK) == 0;
 }
 
+/* An empty ConfigFS UDC means unbound. A bound UDC with no cable is healthy. */
+static bool read_gadget_udc(const usb_mgr_t *mgr, char *name, size_t size) {
+    char path[320];
+    snprintf(path, sizeof(path), "%s/UDC", mgr->gadget_dir);
+    return read_file_trim(path, name, size);
+}
+
 static bool mount_ffs_instance(const usb_mgr_t *mgr, const char *name,
                                unsigned int uid, unsigned int gid) {
     char dir[320];
@@ -944,10 +956,15 @@ static bool setup_gadget_infrastructure(usb_mgr_t *mgr) {
     mount_ffs_instance(mgr, "mtp", 1000, 1024);
     mount_ffs_instance(mgr, "ptp", 1000, 1024);
 
+    /* A manager restart can inherit a live composite, or its links after FFS closed. */
+    sync_linked_flags_from_sysfs(mgr);
+    mgr->desired_android_functions = (mgr->link_adb ? USB_FUNC_ADB : 0) |
+                                     (mgr->link_mtp ? USB_FUNC_MTP : 0) |
+                                     (mgr->link_ptp ? USB_FUNC_PTP : 0);
+
     /* Ensure baseline RNDIS+ACM is bound if UDC is not already bound */
     char cur_udc[64] = {0};
-    snprintf(p, sizeof(p), "%s/UDC", mgr->gadget_dir);
-    read_file_trim(p, cur_udc, sizeof(cur_udc));
+    if (!read_gadget_udc(mgr, cur_udc, sizeof(cur_udc))) return false;
     if (!cur_udc[0] && mgr->udc_name[0]) {
         clear_config_symlinks(mgr);
         link_gadget_function(mgr, "rndis.usb0");
@@ -961,6 +978,7 @@ static bool setup_gadget_infrastructure(usb_mgr_t *mgr) {
         }
     } else if (cur_udc[0]) {
         snprintf(mgr->udc_name, sizeof(mgr->udc_name), "%s", cur_udc);
+        mgr->android_functions = mgr->desired_android_functions;
     }
 
     sync_linked_flags_from_sysfs(mgr);
@@ -985,13 +1003,16 @@ static char *format_gadget_fields(usb_mgr_t *mgr) {
     pst = mgr->port;
     pthread_mutex_unlock(&mgr->port_lock);
 
+    char bound_udc[64] = {0};
+    bool bound = !mgr->enable_gadget ||
+                 (read_gadget_udc(mgr, bound_udc, sizeof(bound_udc)) && bound_udc[0]);
     sbuf_t sb;
     sbuf_init(&sb, 384);
     sbuf_printf(&sb, "\"functions\":%llu,\"applied\":%s,\"tetheringEnabled\":%s,\"udc\":",
                 (unsigned long long)mgr->android_functions,
-                mgr->functions_applied ? "true" : "false",
+                (bound && mgr->functions_applied) ? "true" : "false",
                 mgr->tethering_enabled ? "true" : "false");
-    sbuf_append_json_str(&sb, mgr->udc_name);
+    sbuf_append_json_str(&sb, mgr->enable_gadget ? bound_udc : mgr->udc_name);
     sbuf_append(&sb, ",\"udcState\":");
     sbuf_append_json_str(&sb, pst.udc_state);
     sbuf_append(&sb, ",\"speed\":");
@@ -1011,8 +1032,11 @@ static char *format_gadget_fields(usb_mgr_t *mgr) {
     return sbuf_detach(&sb);
 }
 
+enum gadget_request { GADGET_SET, GADGET_RESET, GADGET_RECONCILE };
+
 static bool apply_gadget_functions(usb_mgr_t *mgr, uint64_t funcs, int timeout_ms,
-                                   bool force_rebind, char *err_out, size_t err_sz) {
+                                   enum gadget_request request, char *err_out, size_t err_sz) {
+    bool force_rebind = request == GADGET_RESET;
     if (err_out && err_sz > 0) err_out[0] = '\0';
     if (timeout_ms < 200) timeout_ms = 200;
     if (timeout_ms > 4000) timeout_ms = 4000;
@@ -1066,6 +1090,11 @@ static bool apply_gadget_functions(usb_mgr_t *mgr, uint64_t funcs, int timeout_m
     bool new_acm   = (!new_mtp && !new_ptp);
 
     pthread_mutex_lock(&mgr->gadget_lock);
+    /* A newer HAL request may have won while the monitor waited for ep1. */
+    if (request == GADGET_RECONCILE && funcs != mgr->desired_android_functions) {
+        pthread_mutex_unlock(&mgr->gadget_lock);
+        return false;
+    }
     if (!mgr->udc_name[0]) discover_udc(mgr->udc_name, sizeof(mgr->udc_name));
     if (!mgr->udc_name[0]) {
         pthread_mutex_unlock(&mgr->gadget_lock);
@@ -1075,17 +1104,24 @@ static bool apply_gadget_functions(usb_mgr_t *mgr, uint64_t funcs, int timeout_m
 
     char udc_p[320], cur_udc[64] = {0};
     snprintf(udc_p, sizeof(udc_p), "%s/UDC", mgr->gadget_dir);
-    read_file_trim(udc_p, cur_udc, sizeof(cur_udc));
+    if (!read_file_trim(udc_p, cur_udc, sizeof(cur_udc))) {
+        pthread_mutex_unlock(&mgr->gadget_lock);
+        if (err_out) snprintf(err_out, err_sz, "cannot read gadget UDC");
+        return false;
+    }
 
-    bool same_links = (cur_udc[0] != '\0') &&
-                      (mgr->link_rndis == new_rndis) &&
+    if (!cur_udc[0]) sync_linked_flags_from_sysfs(mgr);
+    bool same_links = (mgr->link_rndis == new_rndis) &&
                       (mgr->link_acm   == new_acm)   &&
                       (mgr->link_adb   == new_adb)   &&
                       (mgr->link_mtp   == new_mtp)   &&
                       (mgr->link_ptp   == new_ptp);
 
+    /* FFS teardown leaves the links intact. Reuse them when still suitable. */
     bool ok = true;
-    if (!same_links || force_rebind) {
+    if (same_links && !cur_udc[0] && write_file_str(udc_p, mgr->udc_name)) {
+        fprintf(stderr, "[robot-usb-mgr] restored UDC binding on %s\n", mgr->udc_name);
+    } else if (!cur_udc[0] || !same_links || force_rebind) {
         if (cur_udc[0]) {
             (void)write_file_str(udc_p, "\n");
             usleep(force_rebind ? 200000 : 80000);
@@ -1144,6 +1180,9 @@ static bool apply_gadget_functions(usb_mgr_t *mgr, uint64_t funcs, int timeout_m
             (void)write_file_str(cfg_str_p, "RNDIS+ACM");
             (void)write_file_str(udc_p, mgr->udc_name);
             sync_linked_flags_from_sysfs(mgr);
+            /* Baseline has no FFS links. Keep the request pending for the next poll. */
+            mgr->desired_android_functions = funcs;
+            mgr->android_functions &= ~(USB_FUNC_ADB | USB_FUNC_MTP | USB_FUNC_PTP);
             mgr->functions_applied = false;
             sbuf_free(&cfg_label);
             pthread_mutex_unlock(&mgr->gadget_lock);
@@ -1166,7 +1205,8 @@ static bool apply_gadget_functions(usb_mgr_t *mgr, uint64_t funcs, int timeout_m
     if (want_tether) effective |= (funcs & USB_FUNC_NCM) ? USB_FUNC_NCM : USB_FUNC_RNDIS;
     mgr->desired_android_functions = funcs;
     mgr->android_functions = effective;
-    mgr->functions_applied = true;
+    mgr->functions_applied = (!want_adb || new_adb) && (!want_mtp || new_mtp) &&
+                             (!want_ptp || new_ptp);
 
     bool missing_required_ffs = (want_mtp && !new_mtp) || (want_ptp && !new_ptp);
     if (missing_required_ffs) {
@@ -1792,17 +1832,27 @@ static void *monitor_thread_main(void *arg) {
             refresh_and_broadcast_port(mgr);
 
             if (mgr->enable_gadget) {
+                pthread_mutex_lock(&mgr->port_lock);
+                bool host = strcmp(mgr->port.data_role, "host") == 0;
+                pthread_mutex_unlock(&mgr->port_lock);
+                if (host) continue;
+
                 pthread_mutex_lock(&mgr->gadget_lock);
                 uint64_t want = mgr->desired_android_functions;
                 uint64_t cur = mgr->android_functions;
+                /* ffs_closed() can unregister the entire gadget without changing
+                 * the function links or Android's requested function mask. */
+                char bound_udc[64];
+                bool unbound = read_gadget_udc(mgr, bound_udc, sizeof(bound_udc)) && !bound_udc[0];
                 pthread_mutex_unlock(&mgr->gadget_lock);
                 bool pending_adb = ((want & USB_FUNC_ADB) && !(cur & USB_FUNC_ADB) && ffs_is_ready(mgr, "adb"));
                 bool pending_mtp = ((want & USB_FUNC_MTP) && !(cur & USB_FUNC_MTP) && ffs_is_ready(mgr, "mtp"));
                 bool pending_ptp = ((want & USB_FUNC_PTP) && !(cur & USB_FUNC_PTP) && ffs_is_ready(mgr, "ptp"));
-                if (pending_adb || pending_mtp || pending_ptp) {
-                    fprintf(stderr, "[robot-usb-mgr] deferred FFS endpoint became ready; reconciling functions=0x%llx\n",
+                if (unbound || pending_adb || pending_mtp || pending_ptp) {
+                    fprintf(stderr, "[robot-usb-mgr] %s, reconciling functions=0x%llx\n",
+                            unbound ? "UDC unbound" : "deferred FFS endpoint ready",
                             (unsigned long long)want);
-                    (void)apply_gadget_functions(mgr, want, 500, false, NULL, 0);
+                    (void)apply_gadget_functions(mgr, want, 500, GADGET_RECONCILE, NULL, 0);
                 }
             }
         }
@@ -1891,7 +1941,7 @@ static void handle_client_cmd(usb_mgr_t *mgr, usb_client_t *c, int64_t id,
         json_get_int(req_json, "timeoutMs", &timeout_ms);
 
         char err_buf[160] = {0};
-        if (apply_gadget_functions(mgr, (uint64_t)funcs_i64, timeout_ms, false,
+        if (apply_gadget_functions(mgr, (uint64_t)funcs_i64, timeout_ms, GADGET_SET,
                                    err_buf, sizeof(err_buf))) {
             pthread_mutex_lock(&mgr->gadget_lock);
             char *fields = format_gadget_fields(mgr);
@@ -1910,7 +1960,7 @@ static void handle_client_cmd(usb_mgr_t *mgr, usb_client_t *c, int64_t id,
         pthread_mutex_unlock(&mgr->gadget_lock);
 
         char err_buf[160] = {0};
-        if (apply_gadget_functions(mgr, cur_funcs, 1500, true, err_buf, sizeof(err_buf))) {
+        if (apply_gadget_functions(mgr, cur_funcs, 1500, GADGET_RESET, err_buf, sizeof(err_buf))) {
             send_ok(c, id, NULL);
         } else {
             send_err(c, id, err_buf[0] ? err_buf : "USB gadget reset failed");
