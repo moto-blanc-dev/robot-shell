@@ -412,10 +412,10 @@ static int handle_fold_fallback_timer(void *data) {
 		return 0;
 	}
 	/* Respect sleep when folding to sleep/lock and already OFF; wake on unfold if configured */
-	if (server->dpms_mode == ROBOT_DPMS_OFF) {
+	if (server->dpms_mode != ROBOT_DPMS_ON) {
 		if (!server->fold.folded && server->fold.cfg.unfold_wake) {
 			server->dpms_mode = ROBOT_DPMS_ON;
-		} else {
+		} else if (server->dpms_mode == ROBOT_DPMS_OFF) {
 			return 0;
 		}
 	}

@@ -47,14 +47,14 @@ Role: Slim 120Hz Wayland hardware host compositor for Motorola Razr Fold (`blanc
 |---|---|---|
 | `dpms on` | `OK dpms on` | Powers on active DRM output at 120Hz and restores saved backlight brightness |
 | `dpms off` | `OK dpms off` | Saves backlight, blanks backlight to `0`, and disables active DRM output (prevents OLED burn-in) |
-| `dpms doze` | `OK dpms doze` | Keeps active output enabled at low AoD backlight (~5% of `max_brightness`, preserving saved brightness) |
+| `dpms doze` | `OK dpms doze` | Keeps active output enabled at low AoD backlight (`doze_brightness` or ~7% of `max_brightness`, preserving saved `ON` brightness) |
 | `get_fold_state` | `FOLD_STATE <folded\|unfolded> <w> <h> <refresh_mHz> <cx>,<cy>,<cw>,<ch> <output> <scale>` | Queries active foldable display geometry and cutout |
 | `fold_override auto\|outer\|inner` | `OK fold_override <mode>` | Overrides or restores dual Hall sensor output switching |
 | `power_key_mode bridge\|local` | `OK power_key_mode <mode>` | `bridge`: wakes screen if off and delegates power-while-on to Android/bridge; `local` (default until bridge claims): toggles DPMS locally on short press |
 | `idle_timeout <seconds>` | `OK idle_timeout <seconds>` | Configures idle DPMS-off timeout (`0` disables; respects `zwp_idle_inhibit_v1`) |
 | `display_control android\|local` | `OK display_control <mode>` | Delegates panel DRM switching to Android (`android`, auto-reverts to `local` on disconnect or pinned surface destroy) |
 | `display_power <0\|1\|inner\|outer\|DSI-2\|DSI-1> <on\|doze\|off>` | `OK display_power <id> <mode>` | Per-display power control with exclusive `blanc` DPU sequencing & `commit_seq` frame-synced backlight reveal |
-| `display_brightness <0\|1\|inner\|outer\|DSI-2\|DSI-1> <0.0..1.0>` | `OK display_brightness <id> <raw>` | Syncs per-panel brightness cleanly without breaking reveal-hold or waking `OFF`/`DOZE` panels |
+| `display_brightness <0\|1\|inner\|outer\|DSI-2\|DSI-1> <0.0..1.0>` | `OK display_brightness <id> <raw>` | Syncs per-panel brightness cleanly for `ON` (`saved_brightness`) and `DOZE` (`doze_brightness`) without breaking reveal-hold or waking `OFF` panels |
 | `fold_reveal` | `OK fold_reveal` | Explicitly lifts any active fold-reveal backlight hold |
 | `focus_android` | `OK focus_android` | Returns window & input focus to the active Waydroid Android window |
 | `subscribe text\|json` | `OK subscribe <fmt>` (followed by current `FOLD_STATE` & `DPMS` events) | Selects broadcast event format for this connection |
@@ -81,7 +81,7 @@ HW_KEY volume_up press 115 1823500
 - `{"cmd":"dpms","mode":"on"|"off"|"doze"}` *(also accepts legacy `{"cmd":"set_dpms","on":true|false}`)*.
 - `{"cmd":"set_display_control","mode":"android"|"local"}` *(alias `"display_control"`)* — Switches between local Hall DRM switching and Android Composer per-display power ownership (auto-reverts to `local` on owner disconnect or all `waydroid.display.*` surface destruction).
 - `{"cmd":"display_power","display":0|1|"inner"|"outer"|"DSI-2"|"DSI-1","mode":"on"|"doze"|"off"}` — Exclusive per-display power control (display `0`/`inner` = `DSI-2` at scene `(0,0)`, display `1`/`outer` = `DSI-1` at scene `(4096,0)`).
-- `{"cmd":"display_brightness","display":0|1|"inner"|"outer"|"DSI-2"|"DSI-1","brightness":0.65}` *(optional integer `"raw"`)* — Updates per-panel target brightness, deferring sysfs writes while held dark for fold reveal or while `OFF`/`DOZE`.
+- `{"cmd":"display_brightness","display":0|1|"inner"|"outer"|"DSI-2"|"DSI-1","brightness":0.65}` *(optional integer `"raw"`)* — Updates per-panel target brightness (`saved_brightness` in `ON`, `doze_brightness` in `DOZE`), applying immediately when lit (`ON`/`DOZE`) and deferring sysfs writes while held dark for fold reveal or while `OFF`.
 - `{"cmd":"fold_reveal"}` — Explicitly lifts any active fold-reveal backlight hold.
 - `{"cmd":"set_fold_override","mode":"auto"|"outer"|"inner"}`.
 - `{"cmd":"set_power_key_mode","mode":"bridge"|"local"}`.

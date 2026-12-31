@@ -25,8 +25,7 @@ pam_dep        = cc.find_library('pam')
 fcitx5_utils_dep = dependency('Fcitx5Utils')
 libime_core_dep  = cpp.find_library('IMECore')
 libime_py_dep    = cpp.find_library('IMEPinyin')
-sysroot = meson.get_external_property('sys_root', '')
-libime_inc       = include_directories(sysroot + '/usr/include/LibIME', is_system: true)
+libime_inc       = include_directories(meson.get_external_property('sys_root', '') + '/usr/include/LibIME', is_system: true)
 
 bridge_srcs = files(
   'src/bridge_json.c',
@@ -37,6 +36,7 @@ bridge_srcs = files(
   'src/bridge_systemd.c',
   'src/bridge_pkg.c',
   'src/bridge_ssc.c',
+  'src/bridge_dsds.c',
   'src/bridge_hal.c',
   'src/bridge_camera.c',
   'src/bridge_server.c',

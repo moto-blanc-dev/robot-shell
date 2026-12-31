@@ -153,6 +153,7 @@ struct robot_output {
 	/* Sysfs backlight save/restore across DPMS on/doze/off transitions */
 	char backlight_dir[128];
 	int saved_brightness;
+	int doze_brightness;
 
 	/* Frame-synced backlight reveal during fold/power switch (Android ScreenOnBlocker style) */
 	bool pending_fold_reveal;

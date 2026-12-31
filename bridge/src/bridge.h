@@ -142,9 +142,10 @@ typedef struct bridge_ev_cmd {
     struct bridge_ev_cmd *next;
 } bridge_ev_cmd_t;
 
-/* Forward declarations for camera manager, Qualcomm SSC client, package & polkit managers */
+/* Forward declarations for camera manager, Qualcomm SSC client, DSDS manager, package & polkit managers */
 typedef struct bridge_cam_mgr bridge_cam_mgr_t;
 typedef struct bridge_ssc bridge_ssc_t;
+typedef struct bridge_dsds bridge_dsds_t;
 typedef struct bridge_pkg_mgr bridge_pkg_mgr_t;
 typedef struct bridge_polkit_mgr bridge_polkit_mgr_t;
 
@@ -213,15 +214,17 @@ struct bridge_ctx {
     sd_bus_slot *mm_obj_added_slot;
     sd_bus_slot *mm_obj_removed_slot;
     sd_bus_slot *mm_loc_prop_slot;
+    sd_bus_slot *dsds_state_slot;
     sd_bus_slot *locale_prop_slot;
     sd_bus_slot *timedate_prop_slot;
     sd_bus_slot *hostname_prop_slot;
+    volatile bool modem_refresh_pending;
     int64_t last_wifi_ev_ms;
     int64_t last_wifi_ap_ev_ms;
     int64_t last_modem_ev_ms;
     char last_wifi_key[448];
     char last_wifi_ap_key[320];
-    char last_modem_key[896];
+    char last_modem_key[1536];
     char mm_sms_emitted[32][128];
     int mm_sms_emitted_idx;
 
@@ -313,6 +316,9 @@ struct bridge_ctx {
     bool call_audio_muted;
     int call_audio_volume_pct;
 
+    /* Dual-SIM Dual-Standby (DSDS) QMI manager */
+    bridge_dsds_t *dsds;
+
     /* Camera stream manager */
     bridge_cam_mgr_t *cam_mgr;
 
@@ -360,6 +366,7 @@ int bridge_run_server(bridge_ctx_t *ctx);
 /* --- bridge_dbus.c --- */
 bool bridge_dbus_start(bridge_ctx_t *ctx);
 void bridge_dbus_stop(bridge_ctx_t *ctx);
+void bridge_dbus_trigger_modem_refresh(bridge_ctx_t *ctx);
 sd_bus *bridge_acquire_sys_bus(bridge_ctx_t *ctx);
 void bridge_release_sys_bus(bridge_ctx_t *ctx);
 sd_bus *bridge_acquire_user_bus(bridge_ctx_t *ctx);

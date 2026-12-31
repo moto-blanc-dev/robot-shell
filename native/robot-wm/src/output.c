@@ -47,7 +47,7 @@ static void backlight_save_and_blank(struct robot_output *out) {
 	if (!out || !out->backlight_dir[0]) {
 		return;
 	}
-	if (out->server->dpms_mode == ROBOT_DPMS_ON) {
+	if (out->power_mode == ROBOT_DPMS_ON) {
 		int cur = read_sysfs_int(out->backlight_dir, "brightness", -1);
 		if (cur > 0) {
 			out->saved_brightness = cur;
@@ -60,7 +60,7 @@ static void backlight_set_doze(struct robot_output *out) {
 	if (!out || !out->backlight_dir[0]) {
 		return;
 	}
-	if (out->server->dpms_mode == ROBOT_DPMS_ON) {
+	if (out->power_mode == ROBOT_DPMS_ON) {
 		int cur = read_sysfs_int(out->backlight_dir, "brightness", -1);
 		if (cur > 0) {
 			out->saved_brightness = cur;
@@ -72,8 +72,11 @@ static void backlight_set_doze(struct robot_output *out) {
 	}
 	int max_b = read_sysfs_int(out->backlight_dir, "max_brightness", 15600);
 	if (max_b <= 0) max_b = 15600;
-	int doze_b = (max_b * 5) / 100;
-	if (doze_b < 1) doze_b = 1;
+	int doze_b = out->doze_brightness;
+	if (doze_b <= 0 || doze_b > max_b) {
+		doze_b = (max_b * 7) / 100;
+		if (doze_b < 1) doze_b = 1;
+	}
 	write_sysfs_int(out->backlight_dir, "brightness", doze_b);
 }
 
@@ -561,6 +564,8 @@ static void complete_fold_reveal(struct robot_output *out, const char *reason) {
 			} else {
 				backlight_restore(out);
 			}
+		} else if (out->power_mode == ROBOT_DPMS_DOZE) {
+			out->doze_brightness = cur;
 		} else if (out->power_mode == ROBOT_DPMS_ON) {
 			out->saved_brightness = cur;
 		}
@@ -584,7 +589,7 @@ static int handle_fold_reveal_timeout(void *data) {
 
 static int handle_power_wake_watchdog(void *data) {
 	struct robot_server *server = data;
-	if (server->dpms_mode == ROBOT_DPMS_OFF) {
+	if (server->dpms_mode != ROBOT_DPMS_ON) {
 		wlr_log(WLR_INFO, "Power wake watchdog fired -> waking Hall-selected display locally");
 		server->dpms_mode = ROBOT_DPMS_ON;
 		robot_output_apply_active(server, true);
@@ -842,6 +847,52 @@ static bool activate_physical_output(struct robot_server *server, struct robot_o
 		}
 	}
 
+	/*
+	 * Zero-flicker in-place ON <-> DOZE fast path when target is already the sole
+	 * enabled physical output: save/apply brightness cleanly without modeset, touch
+	 * teardown, or Wayland layout churn so SystemUI AOD animations stay seamless.
+	 */
+	if (!prev_enabled && target == server->active_output && target->wlr_output->enabled &&
+			target->power_mode != ROBOT_DPMS_OFF) {
+		enum robot_dpms_mode prev_mode = target->power_mode;
+		enum robot_dpms_mode prev_dpms = server->dpms_mode;
+		if (prev_mode == ROBOT_DPMS_ON && mode == ROBOT_DPMS_DOZE) {
+			int cur = read_sysfs_int(target->backlight_dir, "brightness", -1);
+			if (cur > 0) {
+				target->saved_brightness = cur;
+			}
+			robot_input_cancel_all_touches(server);
+		}
+		target->power_mode = mode;
+		server->dpms_mode = mode;
+
+		if (!target->pending_fold_reveal) {
+			if (mode == ROBOT_DPMS_DOZE) {
+				backlight_set_doze(target);
+			} else {
+				backlight_restore(target);
+			}
+		}
+		if (mode == ROBOT_DPMS_ON) {
+			robot_input_notify_activity(server);
+			wlr_output_schedule_frame(target->wlr_output);
+		}
+
+		wlr_log(WLR_INFO,
+			"Display power %d (%s/%s) in-place %s -> %s (reason=%s, saved_bl=%d, doze_bl=%d)",
+			target->display_id, robot_output_alias(target),
+			target->wlr_output->name ? target->wlr_output->name : "?",
+			robot_dpms_mode_to_str(prev_mode), robot_dpms_mode_to_str(mode),
+			rstr, target->saved_brightness, target->doze_brightness);
+
+		robot_ipc_broadcast_display_power(server, target, mode, rstr);
+		if (prev_dpms != mode) {
+			robot_ipc_broadcast_dpms(server, mode, rstr);
+		}
+		wl_display_flush_clients(server->wl_display);
+		return true;
+	}
+
 	cancel_all_fold_reveals(server);
 
 	/* Cancel & flush active touches BEFORE blocking DRM modeset (~450ms) */
@@ -876,6 +927,12 @@ static bool activate_physical_output(struct robot_server *server, struct robot_o
 	if (prev_enabled) {
 		prev_enabled->power_mode = ROBOT_DPMS_OFF;
 		prev_enabled->touch_suppress_until_ms = 0;
+	}
+	if (target->power_mode == ROBOT_DPMS_ON && mode == ROBOT_DPMS_DOZE) {
+		int cur = read_sysfs_int(target->backlight_dir, "brightness", -1);
+		if (cur > 0) {
+			target->saved_brightness = cur;
+		}
 	}
 	target->power_mode = mode;
 	server->active_output = target;
@@ -1103,16 +1160,23 @@ bool robot_output_set_display_brightness(struct robot_server *server, struct rob
 	if (raw < 0) raw = 0;
 	if (raw > max_b) raw = max_b;
 
+	bool is_doze = (target->power_mode == ROBOT_DPMS_DOZE) ||
+		(target->power_mode == ROBOT_DPMS_OFF && target->android_want_power == ROBOT_DPMS_DOZE);
 	if (raw > 0) {
-		target->saved_brightness = raw;
+		if (is_doze) {
+			target->doze_brightness = raw;
+		} else {
+			target->saved_brightness = raw;
+		}
 	}
 
 	/*
-	 * Defer sysfs write while panel is held dark for fold reveal or is OFF/DOZE
-	 * so we never prematurely illuminate a stale frame or blind a sleeping panel.
+	 * Apply sysfs brightness immediately for both ON and DOZE (AOD) when the panel
+	 * is enabled and not held dark for fold reveal, while deferring writes when
+	 * OFF or waiting for the first post-switch frame.
 	 */
 	bool defer = target->pending_fold_reveal ||
-		target->power_mode != ROBOT_DPMS_ON ||
+		target->power_mode == ROBOT_DPMS_OFF ||
 		!target->wlr_output || !target->wlr_output->enabled;
 	if (!defer) {
 		int bl_power = read_sysfs_int(target->backlight_dir, "bl_power", 0);

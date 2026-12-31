@@ -153,6 +153,38 @@ static void emit_wifi_if_changed(bridge_ctx_t *ctx) {
     free(wf);
 }
 
+static void extract_slot_key_part(const char *obj_json, char *out, size_t out_sz) {
+    bool avail = false, sim_p = false, sim_r = false, roaming = false, d_en = false, d_conn = false;
+    char st[32] = {0}, reg[32] = {0}, op[64] = {0}, op_code[16] = {0}, tech[32] = {0}, apn[64] = {0};
+    char sim_iccid[48] = {0}, sim_imsi[48] = {0}, sim_op[16] = {0}, sim_op_name[64] = {0};
+    char ip[64] = {0}, dns[64] = {0}, imei[32] = {0};
+    if (obj_json && obj_json[0] == '{') {
+        json_get_bool(obj_json, "available", &avail);
+        json_get_bool(obj_json, "simPresent", &sim_p);
+        json_get_bool(obj_json, "simReady", &sim_r);
+        json_get_bool(obj_json, "roaming", &roaming);
+        json_get_bool(obj_json, "dataEnabled", &d_en);
+        json_get_bool(obj_json, "dataConnected", &d_conn);
+        json_get_string(obj_json, "state", st, sizeof(st));
+        json_get_string(obj_json, "registrationState", reg, sizeof(reg));
+        json_get_string(obj_json, "operator", op, sizeof(op));
+        json_get_string(obj_json, "operatorCode", op_code, sizeof(op_code));
+        json_get_string(obj_json, "simIccid", sim_iccid, sizeof(sim_iccid));
+        json_get_string(obj_json, "simImsi", sim_imsi, sizeof(sim_imsi));
+        json_get_string(obj_json, "simOperatorCode", sim_op, sizeof(sim_op));
+        json_get_string(obj_json, "simOperatorName", sim_op_name, sizeof(sim_op_name));
+        json_get_string(obj_json, "accessTech", tech, sizeof(tech));
+        json_get_string(obj_json, "apn", apn, sizeof(apn));
+        json_get_string(obj_json, "ipv4", ip, sizeof(ip));
+        json_get_string(obj_json, "dns", dns, sizeof(dns));
+        json_get_string(obj_json, "imei", imei, sizeof(imei));
+    }
+    snprintf(out, out_sz,
+             "%d|%d|%d|%d|%d|%d|%.16s|%.16s|%.32s|%.12s|%.24s|%.24s|%.12s|%.32s|%.16s|%.32s|%.32s|%.32s|%.20s",
+             avail ? 1 : 0, sim_p ? 1 : 0, sim_r ? 1 : 0, roaming ? 1 : 0, d_en ? 1 : 0, d_conn ? 1 : 0,
+             st, reg, op, op_code, sim_iccid, sim_imsi, sim_op, sim_op_name, tech, apn, ip, dns, imei);
+}
+
 static void emit_modem_if_changed(bridge_ctx_t *ctx) {
     char *mf = bridge_hal_modem_fields_json(ctx);
     if (!mf) return;
@@ -160,38 +192,45 @@ static void emit_modem_if_changed(bridge_ctx_t *ctx) {
     sbuf_t obj_sb;
     sbuf_init(&obj_sb, strlen(mf) + 8);
     sbuf_printf(&obj_sb, "{%s}", mf);
-    bool avail = false, sim_p = false, sim_r = false, roaming = false, d_en = false, d_conn = false;
-    char st[32] = {0}, reg[32] = {0}, op[64] = {0}, op_code[16] = {0}, tech[32] = {0}, apn[64] = {0};
-    char sim_iccid[48] = {0}, sim_imsi[48] = {0}, sim_op[16] = {0}, sim_op_name[64] = {0};
-    char ip[64] = {0}, dns[64] = {0}, imei[32] = {0}, imei2[32] = {0};
-    json_get_bool(obj_sb.data, "available", &avail);
-    json_get_bool(obj_sb.data, "simPresent", &sim_p);
-    json_get_bool(obj_sb.data, "simReady", &sim_r);
-    json_get_bool(obj_sb.data, "roaming", &roaming);
-    json_get_bool(obj_sb.data, "dataEnabled", &d_en);
-    json_get_bool(obj_sb.data, "dataConnected", &d_conn);
-    json_get_string(obj_sb.data, "state", st, sizeof(st));
-    json_get_string(obj_sb.data, "registrationState", reg, sizeof(reg));
-    json_get_string(obj_sb.data, "operator", op, sizeof(op));
-    json_get_string(obj_sb.data, "operatorCode", op_code, sizeof(op_code));
-    json_get_string(obj_sb.data, "simIccid", sim_iccid, sizeof(sim_iccid));
-    json_get_string(obj_sb.data, "simImsi", sim_imsi, sizeof(sim_imsi));
-    json_get_string(obj_sb.data, "simOperatorCode", sim_op, sizeof(sim_op));
-    json_get_string(obj_sb.data, "simOperatorName", sim_op_name, sizeof(sim_op_name));
-    json_get_string(obj_sb.data, "accessTech", tech, sizeof(tech));
-    json_get_string(obj_sb.data, "apn", apn, sizeof(apn));
-    json_get_string(obj_sb.data, "ipv4", ip, sizeof(ip));
-    json_get_string(obj_sb.data, "dns", dns, sizeof(dns));
-    json_get_string(obj_sb.data, "imei", imei, sizeof(imei));
+
+    int pref_slot = 0;
+    char imei2[32] = {0};
+    json_get_int(obj_sb.data, "preferredDataSlot", &pref_slot);
     json_get_string(obj_sb.data, "imei2", imei2, sizeof(imei2));
+
+    char k_top[640] = {0};
+    char k_slot1[640] = {0};
+    extract_slot_key_part(obj_sb.data, k_top, sizeof(k_top));
+
+    const char *slots_val = json_obj_find_val(obj_sb.data, "slots");
+    if (slots_val && *slots_val == '[') {
+        const char *p = json_skip_ws(slots_val + 1);
+        /* Skip slot 0 object, parse slot 1 object */
+        if (*p == '{') {
+            p = json_skip_value(p);
+            p = json_skip_ws(p);
+            if (*p == ',') {
+                p = json_skip_ws(p + 1);
+                if (*p == '{') {
+                    const char *end = json_skip_value(p);
+                    if (end > p) {
+                        size_t slen = (size_t)(end - p);
+                        char *s1_copy = malloc(slen + 1);
+                        if (s1_copy) {
+                            memcpy(s1_copy, p, slen);
+                            s1_copy[slen] = '\0';
+                            extract_slot_key_part(s1_copy, k_slot1, sizeof(k_slot1));
+                            free(s1_copy);
+                        }
+                    }
+                }
+            }
+        }
+    }
     sbuf_free(&obj_sb);
 
-    char key[896];
-    snprintf(key, sizeof(key),
-             "%d|%d|%d|%d|%d|%d|%.24s|%.24s|%.48s|%.12s|%.32s|%.32s|%.12s|%.48s|%.24s|%.48s|%.48s|%.48s|%.24s|%.24s",
-             avail ? 1 : 0, sim_p ? 1 : 0, sim_r ? 1 : 0, roaming ? 1 : 0, d_en ? 1 : 0, d_conn ? 1 : 0,
-             st, reg, op, op_code, sim_iccid, sim_imsi, sim_op, sim_op_name, tech, apn, ip, dns,
-             imei, imei2);
+    char key[1536];
+    snprintf(key, sizeof(key), "%d|%.24s|%s||%s", pref_slot, imei2, k_top, k_slot1);
     int64_t now = mono_ms();
     bool core_changed = (strcmp(key, ctx->last_modem_key) != 0);
     if (!core_changed && (now - ctx->last_modem_ev_ms < 3000)) {
@@ -208,6 +247,16 @@ static void emit_modem_if_changed(bridge_ctx_t *ctx) {
     bridge_broadcast(ctx, BRIDGE_SOCK_HAL, TOPIC_NETWORK, sb.data);
     sbuf_free(&sb);
     free(mf);
+}
+
+void bridge_dbus_trigger_modem_refresh(bridge_ctx_t *ctx) {
+    if (!ctx || !ctx->ev_running || ctx->stop_requested) return;
+    ctx->modem_refresh_pending = true;
+    if (ctx->ev_wake_fd >= 0) {
+        uint64_t one = 1;
+        ssize_t w = write(ctx->ev_wake_fd, &one, sizeof(one));
+        (void)w;
+    }
 }
 
 static void emit_wifi_ap_if_changed(bridge_ctx_t *ctx) {
@@ -470,6 +519,10 @@ static void *ev_thread_main(void *arg) {
                          "type='signal',interface='org.freedesktop.DBus.ObjectManager',"
                          "member='InterfacesRemoved',path='/org/freedesktop/ModemManager1'",
                          on_mm_props_changed, ctx);
+        sd_bus_add_match(ctx->ev_sys_bus, &ctx->dsds_state_slot,
+                         "type='signal',interface='org.blanc.DualSimData',"
+                         "member='StateChanged',path='/org/blanc/DualSimData'",
+                         on_mm_props_changed, ctx);
         sd_bus_add_match(ctx->ev_sys_bus, &ctx->locale_prop_slot,
                          "type='signal',interface='org.freedesktop.DBus.Properties',"
                          "member='PropertiesChanged',path='/org/freedesktop/locale1'",
@@ -486,6 +539,12 @@ static void *ev_thread_main(void *arg) {
 
     while (!ctx->stop_requested) {
         drain_ev_cmds(ctx);
+        if (ctx->modem_refresh_pending) {
+            ctx->modem_refresh_pending = false;
+            if (has_hal_network_subscribers(ctx)) {
+                emit_modem_if_changed(ctx);
+            }
+        }
 
         if (ctx->ev_sys_bus) {
             int r;
@@ -536,6 +595,7 @@ static void *ev_thread_main(void *arg) {
     ctx->mm_bearer_prop_slot = sd_bus_slot_unref(ctx->mm_bearer_prop_slot);
     ctx->mm_obj_added_slot = sd_bus_slot_unref(ctx->mm_obj_added_slot);
     ctx->mm_obj_removed_slot = sd_bus_slot_unref(ctx->mm_obj_removed_slot);
+    ctx->dsds_state_slot = sd_bus_slot_unref(ctx->dsds_state_slot);
     ctx->locale_prop_slot = sd_bus_slot_unref(ctx->locale_prop_slot);
     ctx->timedate_prop_slot = sd_bus_slot_unref(ctx->timedate_prop_slot);
     ctx->hostname_prop_slot = sd_bus_slot_unref(ctx->hostname_prop_slot);

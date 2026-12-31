@@ -1,4 +1,5 @@
 #include "bridge.h"
+#include "bridge_dsds.h"
 
 #include <signal.h>
 #include <stdio.h>
@@ -128,6 +129,7 @@ int main(int argc, char **argv) {
     bridge_camera_init(ctx);
     bridge_pkg_init(ctx);
     bridge_dbus_start(ctx);
+    bridge_dsds_init(ctx);
     bridge_polkit_init(ctx);
     bridge_hal_start_sensors(ctx);
 
@@ -137,6 +139,7 @@ int main(int argc, char **argv) {
     ctx->stop_requested = true;
     bridge_hal_stop_sensors(ctx);
     bridge_polkit_shutdown(ctx);
+    bridge_dsds_shutdown(ctx);
     bridge_hal_shutdown(ctx);
     bridge_pkg_shutdown(ctx);
     bridge_camera_shutdown(ctx);

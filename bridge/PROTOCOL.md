@@ -300,23 +300,26 @@ Primary path connects directly over `AF_QIPCRTR` to Qualcomm Snapdragon Sensor C
 - Push event (while subscribed & active):
   `{"event":"sensor_sample","tsNs":...,"accel":[...],"hasAccel":true,"accelAccuracy":3,"gyro":[...],"hasGyro":false,"gyroAccuracy":3,"mag":[...],"hasMag":false,"magAccuracy":3,"gravity":[...],"hasGravity":true,"gravityAccuracy":3,"lightLux":...,"hasLight":false,"proximityNear":false,"hasProximity":false,"proximityDistanceCm":5.0,"hingeAngle":180.0,"folded":false,"orientation":"normal"}`
 
-### 5.4 Cellular Telephony & SMS (`modemmanager-fix` + direct `AF_QIPCRTR` `QMI_DMS` + `callaudiod`)
+### 5.4 Cellular Telephony & SMS (Dual-SIM DSDS: `modemmanager-fix` + direct `AF_QIPCRTR` QMI `DMS`/`UIM`/`NAS`/`VOICE`/`WMS` + `org.blanc.DualSimData` + `callaudiod`)
 - `{"id":20,"cmd":"modem_state"}` (alias `modem_status`)
-  -> `{"id":20,"ok":true,"available":true,"present":true,"state":"connected","simPresent":true,"simReady":true,"simState":"ready","simIccid":"...","simImsi":"...","simOperatorName":"CMLink","simOperatorCode":"45412","simMcc":"454","simMnc":"12","simGid1":"","simGid2":"","operator":"CHINA MOBILE","operatorCode":"46000","mcc":"460","mnc":"00","registrationState":"roaming","roaming":true,"accessTech":"LTE","accessTechCode":"lte","signalQuality":88,"signalDbm":-58,"signalLevel":4,"dataEnabled":true,"dataConnected":true,"apn":"cmhk","ipv4":"...","prefix":24,"gateway":"...","dns":"...","dns2":"...","mtu":1500,"interface":"qmapmux0.0","phoneNumber":"","imei":"...","imei2":"...","imeiSv":"..."}`
-  - `imei`, `imei2`, and `imeiSv` are queried dynamically over `AF_QIPCRTR` `QMI_DMS` (`BIND_SUBSCRIPTION` `0x0054` for primary/secondary + `GET_IDS` `0x0025`, with ModemManager `Imei`/`EquipmentIdentifier` fallback for slot 1) and cached across transient modem states.
-- `{"id":200,"cmd":"modem_set_data_enabled","enabled":true}` (alias `mobile_data_set_enabled`)
+  -> `{"id":20,"ok":true,"available":true,"present":true,"state":"connected","simPresent":true,"simReady":true,"simState":"ready","simIccid":"...","simImsi":"...","simOperatorName":"CMLink","simOperatorCode":"45412","simMcc":"454","simMnc":"12","simGid1":"","simGid2":"","operator":"CHINA MOBILE","operatorCode":"46000","mcc":"460","mnc":"00","registrationState":"roaming","roaming":true,"accessTech":"LTE","accessTechCode":"lte","signalQuality":88,"signalDbm":-58,"signalLevel":4,"dataEnabled":true,"dataConnected":true,"apn":"cmhk","ipv4":"...","prefix":24,"gateway":"...","dns":"...","dns2":"...","mtu":1500,"interface":"qmapmux0.0","phoneNumber":"","imei":"...","imei2":"...","imeiSv":"...","preferredDataSlot":0,"slots":[{"slot":0,...,"cellId":...,"tac":...,"simEid":"...","simIsEuicc":true,"imei":"..."},{"slot":1,...,"cellId":...,"tac":...,"simEid":"","simIsEuicc":false,"imei":"..."}]}`
+  - `imei`, `imei2`, and `imeiSv` are queried dynamically over `AF_QIPCRTR` `QMI_DMS` (`BIND_SUBSCRIPTION` `0x0054` `1=PRIMARY`/`2=SECONDARY` + `GET_IDS` `0x0025`, with ModemManager fallback for slot 1) and cached across transient modem states.
+  - `slots[0]` represents Physical/Logical Slot 1 (backed by ModemManager + QMI UIM/NAS CellID/TAC/RSRP enrichment); `slots[1]` represents Physical/Logical Slot 2 (backed directly by `AF_QIPCRTR` QMI UIM Secondary GW + QMI NAS Sub 1 + `org.blanc.DualSimData` `qmapmux0.1` bearer state).
+  - Top-level `dataConnected`, `apn`, `ipv4`, `prefix`, `gateway`, `dns`, `dns2`, `mtu`, `interface` mirror whichever slot matches `preferredDataSlot` (`0` or `1`).
+- `{"id":200,"cmd":"modem_set_data_enabled","enabled":true}` (aliases `mobile_data_set_enabled`, `wwan_set_enabled`)
+- `{"id":202,"cmd":"modem_set_data_slot","slot":0|1}` -> switches preferred mobile data SIM (`0` = Slot 1 `qmapmux0.0`, `1` = Slot 2 `qmapmux0.1`) via `org.blanc.DualSimData.SetPreferredDataSlot`, preventing roaming leakage on the non-preferred SIM.
 - `{"id":201,"cmd":"network_snapshot"}` -> `{"id":201,"ok":true,"wifi":{...},"modem":{...},"airplane":false}`
-- `{"id":21,"cmd":"call_list"}` -> `{"id":21,"ok":true,"calls":[...]}`
-- `{"id":22,"cmd":"call_dial","number":"+8610086"}` -> `{"id":22,"ok":true,"path":"/org/freedesktop/ModemManager1/Call/0"}`
-- `{"id":23,"cmd":"call_answer","path":"..."}` / `call_hangup` / `{"cmd":"call_dtmf","path":"...","tones":"123"}` -> `{"id":...,"ok":true}`
+- `{"id":21,"cmd":"call_list","slot":0|1}` (`slot` optional; omit for both slots) -> `{"id":21,"ok":true,"calls":[{"slot":0|1,"path":"...","number":"...","direction":"...","state":"...","stateReason":"...","multiparty":false},...]}`
+- `{"id":22,"cmd":"call_dial","number":"+8610086","slot":0|1}` (`slot` optional, defaults to `0`) -> `{"id":22,"ok":true,"slot":0,"path":"/org/freedesktop/ModemManager1/Call/0"}` (or `"slot":1,"path":"qmi-voice://slot2/call/1"`)
+- `{"id":23,"cmd":"call_answer","path":"..."}` / `call_hangup` / `{"cmd":"call_dtmf","path":"...","tones":"123"}` -> dispatches automatically to ModemManager (Slot 0) or QMI VOICE Sub 1 (Slot 1) based on `path`
 - `{"id":24,"cmd":"call_audio_mode","mode":1}` (`0`=default, `1`=voice call)
 - `{"id":25,"cmd":"call_audio_speaker","enabled":true}` / `{"cmd":"call_audio_mute","muted":false}`
-- `{"id":26,"cmd":"sms_list"}` -> `{"id":26,"ok":true,"messages":[...]}`
-- `{"id":27,"cmd":"sms_send","number":"+86...","text":"Hello"}` -> `{"id":27,"ok":true}`
-- `{"id":28,"cmd":"sms_delete","path":"..."}` -> `{"id":28,"ok":true}`
+- `{"id":26,"cmd":"sms_list","slot":0|1}` (`slot` optional; omit for both slots) -> `{"id":26,"ok":true,"messages":[{"slot":0|1,"path":"...","number":"...","text":"...","pduHex":"...","timestamp":"...","state":"...","pduType":"..."},...]}`
+- `{"id":27,"cmd":"sms_send","slot":0|1,"number":"+86...","text":"Hello","pduHex":"..."}` (`slot` defaults to `0`; Slot 1 accepts raw 3GPP TPDU `pduHex` for direct `QMI_WMS` `RAW_SEND` or falls back to `number`+`text`) -> `{"id":27,"ok":true}`
+- `{"id":28,"cmd":"sms_delete","path":"..."}` -> dispatches automatically to ModemManager (Slot 0) or QMI WMS Sub 1 (Slot 1)
 - Push events:
-  - `{"event":"call_state","call":{"path":"...","number":"...","direction":"incoming","state":"ringing_in",...}}`
-  - `{"event":"sms_received","sms":{"path":"...","number":"...","text":"...","timestamp":"...","state":"received","pduType":"deliver"}}`
+  - `{"event":"call_state","call":{"slot":0|1,"path":"...","number":"...","direction":"incoming","state":"ringing_in",...}}`
+  - `{"event":"sms_received","sms":{"slot":0|1,"path":"...","number":"...","text":"...","pduHex":"...","timestamp":"...","state":"received","pduType":"deliver"}}`
   - `{"event":"modem_changed", ...modem_state fields...}` (topic `"network"`)
 
 ### 5.5 NetworkManager (Wi-Fi / Hotspot SoftAP / Mobile Data / Airplane Mode)
@@ -410,10 +413,11 @@ Installed alongside `robot-linux-bridge` and included from `/var/lib/waydroid/lx
 - Writable `tmpfs` on `/metadata` (Android 16 `aconfigd`), bind-mounts for `/run/robot-bridge` and `/home/hcg -> /run/linux-home`.
 - **Qualcomm Iris VPU40 hardware video codec & DMA-BUF heap**: safe `optional` bind-mounts for stable udev symlinks `/dev/video-dec0` (`qcom-iris-decoder`) and `/dev/video-enc0` (`qcom-iris-encoder`), fallback nodes `/dev/video15` & `/dev/video16`, and `/dev/dma_heap/system` (all mode `0666` via `/usr/lib/udev/rules.d/99-zz-robot-shell-hardware.rules`, sorting after `/etc/udev/rules.d/99-blanc-hw.rules` and never touching CAMSS `/dev/video0..14`). Note: `/sys/class/thermal` is already exposed read-only via Waydroid's `/sys` mount.
 - **STMicroelectronics ST21NFC (`/dev/st21nfc`)**: safe `optional` bind-mount for `/dev/st21nfc` (`SUBSYSTEM=="misc", KERNEL=="st21nfc"`, mode `0666` in `99-zz-robot-shell-hardware.rules`) so Android's native `android.hardware.nfc-service.st` (UID `1027` `nfc`) + `NfcNci` accesses the ST21NFC I2C controller directly.
-- **Dedicated cellular veth (`rmnet0`)**: `lxc.net.1.type = veth`, `lxc.net.1.flags = up`, `lxc.net.1.link = waydroid0`, `lxc.net.1.name = rmnet0`, `lxc.net.1.hwaddr = 00:16:3e:f9:d3:04`, `lxc.net.1.mtu = 1500`.
-  - Shares `waydroid0` (`192.168.240.0/24`, gateway & DNS `192.168.240.1`, host NAT masquerade to `wlp1s0`/`qmapmux0.0`).
-  - Container-side static IPv4 assigned by Android `DataNetwork`/`netd` via `IRadioData.setupDataCall`: `192.168.240.200/24` (collision-free with `eth0` DHCP `192.168.240.112`, guarded by `dnsmasq` `LXC_DHCP_PING=true`).
-  - `EthernetNetworkFactory` manages only `eth0` and ignores `rmnet0`, giving Android `Telephony` exclusive L3 ownership of `rmnet0`.
+- **Dedicated dual-SIM cellular veths (`rmnet0` for Slot 1, `rmnet1` for Slot 2)**:
+  - `lxc.net.1`: `name = rmnet0`, `hwaddr = 00:16:3e:f9:d3:04`, `link = waydroid0`, `mtu = 1500` (static container IPv4 `192.168.240.200/24`).
+  - `lxc.net.2`: `name = rmnet1`, `hwaddr = 00:16:3e:f9:d3:05`, `link = waydroid0`, `mtu = 1500` (static container IPv4 `192.168.240.201/24`).
+  - Both share `waydroid0` (`192.168.240.0/24`, gateway & DNS `192.168.240.1`, host NAT masquerade to `wlp1s0`/`qmapmux0.0`/`qmapmux0.1`).
+  - `EthernetNetworkFactory` manages only `eth0` and ignores `rmnet*`, giving Android `Telephony` exclusive L3 ownership of `rmnet0` and `rmnet1`.
 
 ---
 

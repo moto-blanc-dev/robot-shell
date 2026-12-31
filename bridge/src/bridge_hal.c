@@ -1,4 +1,5 @@
 #include "bridge.h"
+#include "bridge_dsds.h"
 #include "bridge_ssc.h"
 
 #include <ctype.h>
@@ -24,8 +25,8 @@
 #define QMI_DMS_SERVICE_ID              2u
 #define QMI_DMS_MSG_GET_IDS             0x0025u
 #define QMI_DMS_MSG_BIND_SUBSCRIPTION   0x0054u
-#define QMI_DMS_SUBS_PRIMARY            0u
-#define QMI_DMS_SUBS_SECONDARY          1u
+#define QMI_DMS_SUBS_PRIMARY            1u
+#define QMI_DMS_SUBS_SECONDARY          2u
 
 #define QMI_LOC_SERVICE_ID              16u
 #define QMI_LOC_CLIENT_REV_V02          2u
@@ -1123,7 +1124,7 @@ static char *read_call_json_on_bus(sd_bus *bus, const char *call_path) {
 
     sbuf_t sb;
     sbuf_init(&sb, 256);
-    sbuf_append(&sb, "{\"path\":");
+    sbuf_append(&sb, "{\"slot\":0,\"path\":");
     sbuf_append_json_str(&sb, call_path);
     sbuf_append(&sb, ",\"number\":");
     sbuf_append_json_str(&sb, number ? number : "");
@@ -1159,7 +1160,7 @@ static char *read_sms_json_with_meta(sd_bus *bus, const char *sms_path,
 
     sbuf_t sb;
     sbuf_init(&sb, 512);
-    sbuf_append(&sb, "{\"path\":");
+    sbuf_append(&sb, "{\"slot\":0,\"path\":");
     sbuf_append_json_str(&sb, sms_path);
     sbuf_append(&sb, ",\"number\":");
     sbuf_append_json_str(&sb, number ? number : "");
@@ -2939,57 +2940,93 @@ static void bridge_get_modem_imeis(bridge_ctx_t *ctx, const char *mm_imei,
     pthread_mutex_unlock(&ctx->modem_id_lock);
 }
 
+static void init_empty_dsds_slot(dsds_slot_info_t *st, int slot_index,
+                                 const char *imei, const char *imei_sv) {
+    memset(st, 0, sizeof(*st));
+    st->slot_index = slot_index;
+    snprintf(st->state, sizeof(st->state), "unavailable");
+    snprintf(st->sim_state, sizeof(st->sim_state), "absent");
+    snprintf(st->reg_state, sizeof(st->reg_state), "unknown");
+    snprintf(st->access_tech, sizeof(st->access_tech), "Unknown");
+    snprintf(st->access_tech_code, sizeof(st->access_tech_code), "unknown");
+    st->signal_dbm = -120;
+    st->mtu = 1500u;
+    if (imei && imei[0]) snprintf(st->imei, sizeof(st->imei), "%s", imei);
+    if (imei_sv && imei_sv[0]) snprintf(st->imei_sv, sizeof(st->imei_sv), "%s", imei_sv);
+}
+
 char *bridge_hal_modem_fields_json(bridge_ctx_t *ctx) {
     char imei1[32] = {0}, imei2[32] = {0}, imei_sv[16] = {0};
+    dsds_data_state_t data_st;
+    bridge_dsds_read_data_state(&data_st);
+
+    dsds_uim_slot_meta_t uim_meta[2];
+    bool have_uim = bridge_dsds_query_uim_slots(uim_meta);
+
     sd_bus *bus = bridge_acquire_sys_bus(ctx);
-    if (!bus) {
-        bridge_get_modem_imeis(ctx, NULL, imei1, sizeof(imei1), imei2, sizeof(imei2),
-                               imei_sv, sizeof(imei_sv));
-        sbuf_t sb;
-        sbuf_init(&sb, 768);
-        sbuf_append(&sb,
-                    "\"available\":false,\"present\":false,\"state\":\"unavailable\","
-                    "\"simPresent\":false,\"simReady\":false,\"simState\":\"absent\","
-                    "\"simIccid\":\"\",\"simImsi\":\"\",\"simOperatorName\":\"\","
-                    "\"simOperatorCode\":\"\",\"simMcc\":\"\",\"simMnc\":\"\","
-                    "\"simGid1\":\"\",\"simGid2\":\"\",\"operator\":\"\",\"operatorCode\":\"\","
-                    "\"mcc\":\"\",\"mnc\":\"\",\"registrationState\":\"unknown\",\"roaming\":false,"
-                    "\"accessTech\":\"Unknown\",\"accessTechCode\":\"unknown\","
-                    "\"signalQuality\":0,\"signalDbm\":-120,\"signalLevel\":0,"
-                    "\"dataEnabled\":false,\"dataConnected\":false,\"apn\":\"\","
-                    "\"ipv4\":\"\",\"prefix\":0,\"gateway\":\"\",\"dns\":\"\",\"dns2\":\"\","
-                    "\"mtu\":1500,\"interface\":\"\",\"phoneNumber\":\"\",\"imei\":");
-        sbuf_append_json_str(&sb, imei1);
-        sbuf_append(&sb, ",\"imei2\":");
-        sbuf_append_json_str(&sb, imei2);
-        sbuf_append(&sb, ",\"imeiSv\":");
-        sbuf_append_json_str(&sb, imei_sv);
-        return sbuf_detach(&sb);
-    }
     char modem[256] = {0};
-    if (!find_primary_modem(bus, modem, sizeof(modem))) {
-        bridge_release_sys_bus(ctx);
+    bool have_mm_modem = (bus != NULL) && find_primary_modem(bus, modem, sizeof(modem));
+
+    if (!have_mm_modem) {
+        if (bus) bridge_release_sys_bus(ctx);
         bridge_get_modem_imeis(ctx, NULL, imei1, sizeof(imei1), imei2, sizeof(imei2),
                                imei_sv, sizeof(imei_sv));
+
+        dsds_slot_info_t slot1, slot2;
+        init_empty_dsds_slot(&slot1, 0, imei1, imei_sv);
+        if (have_uim) {
+            slot1.is_euicc = uim_meta[0].is_euicc;
+            if (uim_meta[0].eid[0]) snprintf(slot1.sim_eid, sizeof(slot1.sim_eid), "%s", uim_meta[0].eid);
+            if (uim_meta[0].present && uim_meta[0].iccid[0]) {
+                slot1.sim_present = true;
+                snprintf(slot1.sim_state, sizeof(slot1.sim_state), "initializing");
+                snprintf(slot1.sim_iccid, sizeof(slot1.sim_iccid), "%s", uim_meta[0].iccid);
+            }
+        }
+        bridge_dsds_query_slot2(ctx, imei2, imei_sv, &data_st, &slot2);
+
+        const dsds_slot_info_t *dds = (data_st.preferred_data_slot == 1) ? &slot2 : &slot1;
         sbuf_t sb;
-        sbuf_init(&sb, 768);
-        sbuf_append(&sb,
+        sbuf_init(&sb, 2048);
+        sbuf_printf(&sb,
                     "\"available\":false,\"present\":false,\"state\":\"unavailable\","
-                    "\"simPresent\":false,\"simReady\":false,\"simState\":\"absent\","
-                    "\"simIccid\":\"\",\"simImsi\":\"\",\"simOperatorName\":\"\","
-                    "\"simOperatorCode\":\"\",\"simMcc\":\"\",\"simMnc\":\"\","
-                    "\"simGid1\":\"\",\"simGid2\":\"\",\"operator\":\"\",\"operatorCode\":\"\","
-                    "\"mcc\":\"\",\"mnc\":\"\",\"registrationState\":\"unknown\",\"roaming\":false,"
-                    "\"accessTech\":\"Unknown\",\"accessTechCode\":\"unknown\","
-                    "\"signalQuality\":0,\"signalDbm\":-120,\"signalLevel\":0,"
-                    "\"dataEnabled\":false,\"dataConnected\":false,\"apn\":\"\","
-                    "\"ipv4\":\"\",\"prefix\":0,\"gateway\":\"\",\"dns\":\"\",\"dns2\":\"\","
-                    "\"mtu\":1500,\"interface\":\"\",\"phoneNumber\":\"\",\"imei\":");
+                    "\"simPresent\":%s,\"simReady\":false,\"simState\":",
+                    slot1.sim_present ? "true" : "false");
+        sbuf_append_json_str(&sb, slot1.sim_state);
+        sbuf_append(&sb, ",\"simIccid\":");
+        sbuf_append_json_str(&sb, slot1.sim_iccid);
+        sbuf_append(&sb, ",\"simImsi\":\"\",\"simOperatorName\":\"\","
+                         "\"simOperatorCode\":\"\",\"simMcc\":\"\",\"simMnc\":\"\","
+                         "\"simGid1\":\"\",\"simGid2\":\"\",\"operator\":\"\",\"operatorCode\":\"\","
+                         "\"mcc\":\"\",\"mnc\":\"\",\"registrationState\":\"unknown\",\"roaming\":false,"
+                         "\"accessTech\":\"Unknown\",\"accessTechCode\":\"unknown\","
+                         "\"signalQuality\":0,\"signalDbm\":-120,\"signalLevel\":0,"
+                         "\"dataEnabled\":");
+        sbuf_printf(&sb, "%s,\"dataConnected\":%s,\"apn\":",
+                    data_st.wwan_enabled ? "true" : "false",
+                    dds->data_connected ? "true" : "false");
+        sbuf_append_json_str(&sb, dds->apn);
+        sbuf_append(&sb, ",\"ipv4\":");
+        sbuf_append_json_str(&sb, dds->ipv4);
+        sbuf_printf(&sb, ",\"prefix\":%u,\"gateway\":", dds->prefix);
+        sbuf_append_json_str(&sb, dds->gateway);
+        sbuf_append(&sb, ",\"dns\":");
+        sbuf_append_json_str(&sb, dds->dns1);
+        sbuf_append(&sb, ",\"dns2\":");
+        sbuf_append_json_str(&sb, dds->dns2);
+        sbuf_printf(&sb, ",\"mtu\":%u,\"interface\":", dds->mtu ? dds->mtu : 1500u);
+        sbuf_append_json_str(&sb, dds->iface);
+        sbuf_append(&sb, ",\"phoneNumber\":\"\",\"imei\":");
         sbuf_append_json_str(&sb, imei1);
         sbuf_append(&sb, ",\"imei2\":");
         sbuf_append_json_str(&sb, imei2);
         sbuf_append(&sb, ",\"imeiSv\":");
         sbuf_append_json_str(&sb, imei_sv);
+        sbuf_printf(&sb, ",\"preferredDataSlot\":%d,\"slots\":[", data_st.preferred_data_slot);
+        bridge_dsds_append_slot_json(&sb, &slot1);
+        sbuf_append_char(&sb, ',');
+        bridge_dsds_append_slot_json(&sb, &slot2);
+        sbuf_append_char(&sb, ']');
         return sbuf_detach(&sb);
     }
 
@@ -3111,65 +3148,154 @@ char *bridge_hal_modem_fields_json(bridge_ctx_t *ctx) {
 
     bool sim_ready = sim_present && (state != 2);
     const char *sim_state = sim_present ? (state == 2 ? "locked" : "ready") : "absent";
-    bool data_connected = bearer.connected || (state == 11);
+    bool slot1_is_dds = (data_st.preferred_data_slot == 0);
+    bool slot1_data_connected = slot1_is_dds && (bearer.connected || (state == 11));
+
+    /* Enrich Slot 1 with QMI NAS CellID/TAC/RSRP and UIM EID/eUICC metadata */
+    dsds_nas_info_t nas1;
+    bool have_nas1 = bridge_dsds_query_nas_sub(0u, &nas1) && nas1.valid;
+
+    dsds_slot_info_t slot1, slot2;
+    init_empty_dsds_slot(&slot1, 0, imei1[0] ? imei1 : (imei ? imei : ""), imei_sv);
+    slot1.available = true;
+    slot1.present = true;
+    snprintf(slot1.state, sizeof(slot1.state), "%s",
+             (!slot1_data_connected && state == 11) ? "registered" : mm_modem_state_str(state));
+    slot1.sim_present = sim_present;
+    slot1.sim_ready = sim_ready;
+    snprintf(slot1.sim_state, sizeof(slot1.sim_state), "%s", sim_state);
+    if (iccid && iccid[0]) snprintf(slot1.sim_iccid, sizeof(slot1.sim_iccid), "%s", iccid);
+    if (imsi && imsi[0]) snprintf(slot1.sim_imsi, sizeof(slot1.sim_imsi), "%s", imsi);
+    if (sim_op_name && sim_op_name[0]) snprintf(slot1.sim_operator_name, sizeof(slot1.sim_operator_name), "%s", sim_op_name);
+    if (sim_op_code && sim_op_code[0]) snprintf(slot1.sim_operator_code, sizeof(slot1.sim_operator_code), "%s", sim_op_code);
+    snprintf(slot1.sim_mcc, sizeof(slot1.sim_mcc), "%s", sim_mcc);
+    snprintf(slot1.sim_mnc, sizeof(slot1.sim_mnc), "%s", sim_mnc);
+    snprintf(slot1.sim_gid1, sizeof(slot1.sim_gid1), "%s", sim_gid1);
+    snprintf(slot1.sim_gid2, sizeof(slot1.sim_gid2), "%s", sim_gid2);
+    snprintf(slot1.phone_number, sizeof(slot1.phone_number), "%s", phone);
+    if (have_uim) {
+        slot1.is_euicc = uim_meta[0].is_euicc;
+        if (uim_meta[0].eid[0]) snprintf(slot1.sim_eid, sizeof(slot1.sim_eid), "%s", uim_meta[0].eid);
+        if (!slot1.sim_iccid[0] && uim_meta[0].iccid[0]) {
+            snprintf(slot1.sim_iccid, sizeof(slot1.sim_iccid), "%s", uim_meta[0].iccid);
+        }
+    }
+
+    slot1.roaming = is_roaming;
+    snprintf(slot1.reg_state, sizeof(slot1.reg_state), "%s", mm_reg_state_str(reg_state));
+    if (op_name && op_name[0]) snprintf(slot1.operator_name, sizeof(slot1.operator_name), "%s", op_name);
+    if (op_code && op_code[0]) snprintf(slot1.operator_code, sizeof(slot1.operator_code), "%s", op_code);
+    snprintf(slot1.mcc, sizeof(slot1.mcc), "%s", mcc);
+    snprintf(slot1.mnc, sizeof(slot1.mnc), "%s", mnc);
+    snprintf(slot1.access_tech, sizeof(slot1.access_tech), "%s", mm_access_tech_str(access_tech));
+    snprintf(slot1.access_tech_code, sizeof(slot1.access_tech_code), "%s", mm_access_tech_code(access_tech));
+    slot1.signal_quality = sig_quality;
+    slot1.signal_dbm = signal_pct_to_dbm(sig_quality);
+    slot1.signal_level = signal_pct_to_level(sig_quality);
+    if (have_nas1) {
+        slot1.cell_id = nas1.cell_id;
+        slot1.tac = nas1.tac;
+        if (nas1.signal_dbm > -120 && nas1.signal_dbm <= -44) {
+            slot1.signal_dbm = nas1.signal_dbm;
+            if (slot1.signal_quality == 0u) {
+                slot1.signal_quality = nas1.signal_quality;
+                slot1.signal_level = nas1.signal_level;
+            }
+        }
+        if (strcmp(slot1.access_tech_code, "unknown") == 0 &&
+            strcmp(nas1.access_tech_code, "unknown") != 0) {
+            snprintf(slot1.access_tech, sizeof(slot1.access_tech), "%s", nas1.access_tech);
+            snprintf(slot1.access_tech_code, sizeof(slot1.access_tech_code), "%s", nas1.access_tech_code);
+        }
+        if (!slot1.operator_code[0] && nas1.operator_code[0]) {
+            snprintf(slot1.operator_code, sizeof(slot1.operator_code), "%s", nas1.operator_code);
+            snprintf(slot1.mcc, sizeof(slot1.mcc), "%s", nas1.mcc);
+            snprintf(slot1.mnc, sizeof(slot1.mnc), "%s", nas1.mnc);
+        }
+    }
+
+    slot1.data_enabled = (wwan_enabled != 0) && slot1_is_dds;
+    slot1.data_connected = slot1_data_connected;
+    snprintf(slot1.apn, sizeof(slot1.apn), "%s", bearer.apn);
+    if (slot1_data_connected) {
+        snprintf(slot1.ipv4, sizeof(slot1.ipv4), "%s", bearer.ip);
+        slot1.prefix = bearer.prefix;
+        snprintf(slot1.gateway, sizeof(slot1.gateway), "%s", bearer.gateway);
+        snprintf(slot1.dns1, sizeof(slot1.dns1), "%s", bearer.dns1);
+        snprintf(slot1.dns2, sizeof(slot1.dns2), "%s", bearer.dns2);
+        slot1.mtu = bearer.mtu ? bearer.mtu : 1500u;
+        snprintf(slot1.iface, sizeof(slot1.iface), "%s", bearer.iface);
+    }
+
+    /* Query Slot 2 independently via direct AF_QIPCRTR QMI UIM + NAS + DSDS data state */
+    bridge_dsds_query_slot2(ctx, imei2, imei_sv, &data_st, &slot2);
+
+    const dsds_slot_info_t *dds = (data_st.preferred_data_slot == 1) ? &slot2 : &slot1;
+    bool top_data_enabled = (wwan_enabled != 0) || (data_st.preferred_data_slot == 1 && slot2.data_connected);
 
     sbuf_t sb;
-    sbuf_init(&sb, 1024);
-    sbuf_printf(&sb, "\"available\":true,\"present\":true,\"state\":\"%s\","
-                     "\"simPresent\":%s,\"simReady\":%s,\"simState\":\"%s\",\"simIccid\":",
-                mm_modem_state_str(state),
+    sbuf_init(&sb, 2560);
+    sbuf_printf(&sb, "\"available\":true,\"present\":true,\"state\":");
+    sbuf_append_json_str(&sb, slot1.state);
+    sbuf_printf(&sb, ",\"simPresent\":%s,\"simReady\":%s,\"simState\":\"%s\",\"simIccid\":",
                 sim_present ? "true" : "false", sim_ready ? "true" : "false", sim_state);
-    sbuf_append_json_str(&sb, iccid ? iccid : "");
+    sbuf_append_json_str(&sb, slot1.sim_iccid);
     sbuf_append(&sb, ",\"simImsi\":");
-    sbuf_append_json_str(&sb, imsi ? imsi : "");
+    sbuf_append_json_str(&sb, slot1.sim_imsi);
     sbuf_append(&sb, ",\"simOperatorName\":");
-    sbuf_append_json_str(&sb, sim_op_name ? sim_op_name : "");
+    sbuf_append_json_str(&sb, slot1.sim_operator_name);
     sbuf_append(&sb, ",\"simOperatorCode\":");
-    sbuf_append_json_str(&sb, sim_op_code ? sim_op_code : "");
+    sbuf_append_json_str(&sb, slot1.sim_operator_code);
     sbuf_append(&sb, ",\"simMcc\":");
-    sbuf_append_json_str(&sb, sim_mcc);
+    sbuf_append_json_str(&sb, slot1.sim_mcc);
     sbuf_append(&sb, ",\"simMnc\":");
-    sbuf_append_json_str(&sb, sim_mnc);
+    sbuf_append_json_str(&sb, slot1.sim_mnc);
     sbuf_append(&sb, ",\"simGid1\":");
-    sbuf_append_json_str(&sb, sim_gid1);
+    sbuf_append_json_str(&sb, slot1.sim_gid1);
     sbuf_append(&sb, ",\"simGid2\":");
-    sbuf_append_json_str(&sb, sim_gid2);
+    sbuf_append_json_str(&sb, slot1.sim_gid2);
     sbuf_append(&sb, ",\"operator\":");
-    sbuf_append_json_str(&sb, op_name ? op_name : "");
+    sbuf_append_json_str(&sb, slot1.operator_name);
     sbuf_append(&sb, ",\"operatorCode\":");
-    sbuf_append_json_str(&sb, op_code ? op_code : "");
+    sbuf_append_json_str(&sb, slot1.operator_code);
     sbuf_append(&sb, ",\"mcc\":");
-    sbuf_append_json_str(&sb, mcc);
+    sbuf_append_json_str(&sb, slot1.mcc);
     sbuf_append(&sb, ",\"mnc\":");
-    sbuf_append_json_str(&sb, mnc);
+    sbuf_append_json_str(&sb, slot1.mnc);
     sbuf_printf(&sb, ",\"registrationState\":\"%s\",\"roaming\":%s,"
                      "\"accessTech\":\"%s\",\"accessTechCode\":\"%s\","
                      "\"signalQuality\":%u,\"signalDbm\":%d,\"signalLevel\":%d,"
                      "\"dataEnabled\":%s,\"dataConnected\":%s,\"apn\":",
-                mm_reg_state_str(reg_state),
-                is_roaming ? "true" : "false",
-                mm_access_tech_str(access_tech), mm_access_tech_code(access_tech),
-                sig_quality, signal_pct_to_dbm(sig_quality), signal_pct_to_level(sig_quality),
-                wwan_enabled ? "true" : "false", data_connected ? "true" : "false");
-    sbuf_append_json_str(&sb, bearer.apn);
+                slot1.reg_state,
+                slot1.roaming ? "true" : "false",
+                slot1.access_tech, slot1.access_tech_code,
+                slot1.signal_quality, slot1.signal_dbm, slot1.signal_level,
+                top_data_enabled ? "true" : "false",
+                dds->data_connected ? "true" : "false");
+    sbuf_append_json_str(&sb, dds->apn);
     sbuf_append(&sb, ",\"ipv4\":");
-    sbuf_append_json_str(&sb, bearer.ip);
-    sbuf_printf(&sb, ",\"prefix\":%u,\"gateway\":", bearer.prefix);
-    sbuf_append_json_str(&sb, bearer.gateway);
+    sbuf_append_json_str(&sb, dds->ipv4);
+    sbuf_printf(&sb, ",\"prefix\":%u,\"gateway\":", dds->prefix);
+    sbuf_append_json_str(&sb, dds->gateway);
     sbuf_append(&sb, ",\"dns\":");
-    sbuf_append_json_str(&sb, bearer.dns1);
+    sbuf_append_json_str(&sb, dds->dns1);
     sbuf_append(&sb, ",\"dns2\":");
-    sbuf_append_json_str(&sb, bearer.dns2);
-    sbuf_printf(&sb, ",\"mtu\":%u,\"interface\":", bearer.mtu ? bearer.mtu : 1500u);
-    sbuf_append_json_str(&sb, bearer.iface);
+    sbuf_append_json_str(&sb, dds->dns2);
+    sbuf_printf(&sb, ",\"mtu\":%u,\"interface\":", dds->mtu ? dds->mtu : 1500u);
+    sbuf_append_json_str(&sb, dds->iface);
     sbuf_append(&sb, ",\"phoneNumber\":");
-    sbuf_append_json_str(&sb, phone);
+    sbuf_append_json_str(&sb, slot1.phone_number);
     sbuf_append(&sb, ",\"imei\":");
-    sbuf_append_json_str(&sb, imei1[0] ? imei1 : (imei ? imei : ""));
+    sbuf_append_json_str(&sb, slot1.imei);
     sbuf_append(&sb, ",\"imei2\":");
     sbuf_append_json_str(&sb, imei2);
     sbuf_append(&sb, ",\"imeiSv\":");
     sbuf_append_json_str(&sb, imei_sv);
+    sbuf_printf(&sb, ",\"preferredDataSlot\":%d,\"slots\":[", data_st.preferred_data_slot);
+    bridge_dsds_append_slot_json(&sb, &slot1);
+    sbuf_append_char(&sb, ',');
+    bridge_dsds_append_slot_json(&sb, &slot2);
+    sbuf_append_char(&sb, ']');
 
     free(op_name);
     free(op_code);
@@ -5221,6 +5347,23 @@ void bridge_hal_handle(bridge_ctx_t *ctx, bridge_client_t *c, int64_t id,
         return;
     }
 
+    if (strcmp(cmd, "modem_set_data_slot") == 0) {
+        int slot = 0;
+        if (!json_get_int(req_json, "slot", &slot) || (slot != 0 && slot != 1)) {
+            bridge_client_send_err(c, id, "invalid slot (must be 0 or 1)");
+            return;
+        }
+        if (bridge_dsds_set_preferred_data_slot(ctx, slot)) {
+            bridge_dbus_trigger_modem_refresh(ctx);
+            char extra[48];
+            snprintf(extra, sizeof(extra), "\"preferredDataSlot\":%d", slot);
+            bridge_client_send_ok(c, id, extra);
+        } else {
+            bridge_client_send_err(c, id, "SetPreferredDataSlot failed");
+        }
+        return;
+    }
+
     if (strcmp(cmd, "network_snapshot") == 0) {
         char *wf = bridge_hal_wifi_fields_json(ctx);
         char *mf = bridge_hal_modem_fields_json(ctx);
@@ -5239,32 +5382,39 @@ void bridge_hal_handle(bridge_ctx_t *ctx, bridge_client_t *c, int64_t id,
     }
 
     if (strcmp(cmd, "call_list") == 0) {
-        sd_bus *bus = bridge_acquire_sys_bus(ctx);
+        int want_slot = -1;
+        json_get_int(req_json, "slot", &want_slot);
         sbuf_t sb;
         sbuf_init(&sb, 512);
         sbuf_append(&sb, "\"calls\":[");
-        if (bus) {
-            char modem[256] = {0};
-            if (find_primary_modem(bus, modem, sizeof(modem))) {
-                sd_bus_error err = SD_BUS_ERROR_NULL;
-                sd_bus_message *reply = NULL;
-                bool first = true;
-                if (sd_bus_call_method(bus, MM_SVC, modem, MM_VOICE_IF, "ListCalls", &err, &reply, "") >= 0 &&
-                    sd_bus_message_enter_container(reply, 'a', "o") >= 0) {
-                    const char *cpath = NULL;
-                    while (sd_bus_message_read_basic(reply, 'o', &cpath) > 0) {
-                        if (!first) sbuf_append_char(&sb, ',');
-                        first = false;
-                        char *cj = read_call_json_on_bus(bus, cpath);
-                        sbuf_append(&sb, cj);
-                        free(cj);
+        bool first = true;
+        if (want_slot != 1) {
+            sd_bus *bus = bridge_acquire_sys_bus(ctx);
+            if (bus) {
+                char modem[256] = {0};
+                if (find_primary_modem(bus, modem, sizeof(modem))) {
+                    sd_bus_error err = SD_BUS_ERROR_NULL;
+                    sd_bus_message *reply = NULL;
+                    if (sd_bus_call_method(bus, MM_SVC, modem, MM_VOICE_IF, "ListCalls", &err, &reply, "") >= 0 &&
+                        sd_bus_message_enter_container(reply, 'a', "o") >= 0) {
+                        const char *cpath = NULL;
+                        while (sd_bus_message_read_basic(reply, 'o', &cpath) > 0) {
+                            if (!first) sbuf_append_char(&sb, ',');
+                            first = false;
+                            char *cj = read_call_json_on_bus(bus, cpath);
+                            sbuf_append(&sb, cj);
+                            free(cj);
+                        }
+                        sd_bus_message_exit_container(reply);
                     }
-                    sd_bus_message_exit_container(reply);
+                    sd_bus_message_unref(reply);
+                    sd_bus_error_free(&err);
                 }
-                sd_bus_message_unref(reply);
-                sd_bus_error_free(&err);
+                bridge_release_sys_bus(ctx);
             }
-            bridge_release_sys_bus(ctx);
+        }
+        if (want_slot != 0) {
+            bridge_dsds_voice_list_json(&sb, &first);
         }
         sbuf_append_char(&sb, ']');
         bridge_client_send_ok(c, id, sb.data);
@@ -5278,34 +5428,42 @@ void bridge_hal_handle(bridge_ctx_t *ctx, bridge_client_t *c, int64_t id,
             bridge_client_send_err(c, id, "missing number");
             return;
         }
-        sd_bus *bus = bridge_acquire_sys_bus(ctx);
-        if (!bus) { bridge_client_send_err(c, id, "no system bus"); return; }
-        char modem[256] = {0}, call_path[256] = {0};
+        int slot = 0;
+        json_get_int(req_json, "slot", &slot);
+        char call_path[256] = {0};
         bool ok = false;
-        if (find_primary_modem(bus, modem, sizeof(modem))) {
-            sd_bus_error err = SD_BUS_ERROR_NULL;
-            sd_bus_message *reply = NULL;
-            if (sd_bus_call_method(bus, MM_SVC, modem, MM_VOICE_IF, "CreateCall",
-                                   &err, &reply, "a{sv}", 1, "number", "s", number) >= 0 && reply) {
-                const char *cp = NULL;
-                if (sd_bus_message_read(reply, "o", &cp) >= 0 && cp) {
-                    snprintf(call_path, sizeof(call_path), "%s", cp);
-                    sd_bus_error serr = SD_BUS_ERROR_NULL;
-                    sd_bus_message *srep = NULL;
-                    sd_bus_call_method(bus, MM_SVC, cp, MM_CALL_IF, "Start", &serr, &srep, "");
-                    sd_bus_message_unref(srep);
-                    sd_bus_error_free(&serr);
-                    ok = true;
+        if (slot == 1) {
+            ok = bridge_dsds_voice_dial(number, call_path, sizeof(call_path));
+        } else {
+            slot = 0;
+            sd_bus *bus = bridge_acquire_sys_bus(ctx);
+            if (!bus) { bridge_client_send_err(c, id, "no system bus"); return; }
+            char modem[256] = {0};
+            if (find_primary_modem(bus, modem, sizeof(modem))) {
+                sd_bus_error err = SD_BUS_ERROR_NULL;
+                sd_bus_message *reply = NULL;
+                if (sd_bus_call_method(bus, MM_SVC, modem, MM_VOICE_IF, "CreateCall",
+                                       &err, &reply, "a{sv}", 1, "number", "s", number) >= 0 && reply) {
+                    const char *cp = NULL;
+                    if (sd_bus_message_read(reply, "o", &cp) >= 0 && cp) {
+                        snprintf(call_path, sizeof(call_path), "%s", cp);
+                        sd_bus_error serr = SD_BUS_ERROR_NULL;
+                        sd_bus_message *srep = NULL;
+                        sd_bus_call_method(bus, MM_SVC, cp, MM_CALL_IF, "Start", &serr, &srep, "");
+                        sd_bus_message_unref(srep);
+                        sd_bus_error_free(&serr);
+                        ok = true;
+                    }
                 }
+                sd_bus_message_unref(reply);
+                sd_bus_error_free(&err);
             }
-            sd_bus_message_unref(reply);
-            sd_bus_error_free(&err);
+            bridge_release_sys_bus(ctx);
         }
-        bridge_release_sys_bus(ctx);
         if (ok) {
             sbuf_t sb;
-            sbuf_init(&sb, 160);
-            sbuf_append(&sb, "\"path\":");
+            sbuf_init(&sb, 192);
+            sbuf_printf(&sb, "\"slot\":%d,\"path\":", slot);
             sbuf_append_json_str(&sb, call_path);
             bridge_client_send_ok(c, id, sb.data);
             sbuf_free(&sb);
@@ -5321,15 +5479,22 @@ void bridge_hal_handle(bridge_ctx_t *ctx, bridge_client_t *c, int64_t id,
             bridge_client_send_err(c, id, "missing path");
             return;
         }
-        sd_bus *bus = bridge_acquire_sys_bus(ctx);
-        if (!bus) { bridge_client_send_err(c, id, "no system bus"); return; }
-        sd_bus_error err = SD_BUS_ERROR_NULL;
-        sd_bus_message *reply = NULL;
-        const char *m = (strcmp(cmd, "call_answer") == 0) ? "Accept" : "Hangup";
-        bool ok = (sd_bus_call_method(bus, MM_SVC, path, MM_CALL_IF, m, &err, &reply, "") >= 0);
-        sd_bus_message_unref(reply);
-        sd_bus_error_free(&err);
-        bridge_release_sys_bus(ctx);
+        bool ok = false;
+        if (bridge_dsds_is_slot2_call_path(path)) {
+            ok = (strcmp(cmd, "call_answer") == 0)
+                     ? bridge_dsds_voice_answer(path)
+                     : bridge_dsds_voice_hangup(path);
+        } else {
+            sd_bus *bus = bridge_acquire_sys_bus(ctx);
+            if (!bus) { bridge_client_send_err(c, id, "no system bus"); return; }
+            sd_bus_error err = SD_BUS_ERROR_NULL;
+            sd_bus_message *reply = NULL;
+            const char *m = (strcmp(cmd, "call_answer") == 0) ? "Accept" : "Hangup";
+            ok = (sd_bus_call_method(bus, MM_SVC, path, MM_CALL_IF, m, &err, &reply, "") >= 0);
+            sd_bus_message_unref(reply);
+            sd_bus_error_free(&err);
+            bridge_release_sys_bus(ctx);
+        }
         if (ok) bridge_client_send_ok(c, id, NULL);
         else bridge_client_send_err(c, id, "call control failed");
         return;
@@ -5342,15 +5507,20 @@ void bridge_hal_handle(bridge_ctx_t *ctx, bridge_client_t *c, int64_t id,
             bridge_client_send_err(c, id, "missing path or tones");
             return;
         }
-        sd_bus *bus = bridge_acquire_sys_bus(ctx);
-        if (!bus) { bridge_client_send_err(c, id, "no system bus"); return; }
-        sd_bus_error err = SD_BUS_ERROR_NULL;
-        sd_bus_message *reply = NULL;
-        bool ok = (sd_bus_call_method(bus, MM_SVC, path, MM_CALL_IF, "SendDtmf",
-                                      &err, &reply, "s", tones) >= 0);
-        sd_bus_message_unref(reply);
-        sd_bus_error_free(&err);
-        bridge_release_sys_bus(ctx);
+        bool ok = false;
+        if (bridge_dsds_is_slot2_call_path(path)) {
+            ok = bridge_dsds_voice_dtmf(path, tones);
+        } else {
+            sd_bus *bus = bridge_acquire_sys_bus(ctx);
+            if (!bus) { bridge_client_send_err(c, id, "no system bus"); return; }
+            sd_bus_error err = SD_BUS_ERROR_NULL;
+            sd_bus_message *reply = NULL;
+            ok = (sd_bus_call_method(bus, MM_SVC, path, MM_CALL_IF, "SendDtmf",
+                                     &err, &reply, "s", tones) >= 0);
+            sd_bus_message_unref(reply);
+            sd_bus_error_free(&err);
+            bridge_release_sys_bus(ctx);
+        }
         if (ok) bridge_client_send_ok(c, id, NULL);
         else bridge_client_send_err(c, id, "SendDtmf failed");
         return;
@@ -5425,32 +5595,39 @@ void bridge_hal_handle(bridge_ctx_t *ctx, bridge_client_t *c, int64_t id,
     }
 
     if (strcmp(cmd, "sms_list") == 0) {
-        sd_bus *bus = bridge_acquire_sys_bus(ctx);
+        int want_slot = -1;
+        json_get_int(req_json, "slot", &want_slot);
         sbuf_t sb;
         sbuf_init(&sb, 1024);
         sbuf_append(&sb, "\"messages\":[");
-        if (bus) {
-            char modem[256] = {0};
-            if (find_primary_modem(bus, modem, sizeof(modem))) {
-                sd_bus_error err = SD_BUS_ERROR_NULL;
-                sd_bus_message *reply = NULL;
-                bool first = true;
-                if (sd_bus_call_method(bus, MM_SVC, modem, MM_MSG_IF, "List", &err, &reply, "") >= 0 &&
-                    sd_bus_message_enter_container(reply, 'a', "o") >= 0) {
-                    const char *sp = NULL;
-                    while (sd_bus_message_read_basic(reply, 'o', &sp) > 0) {
-                        if (!first) sbuf_append_char(&sb, ',');
-                        first = false;
-                        char *sj = read_sms_json_on_bus(bus, sp);
-                        sbuf_append(&sb, sj);
-                        free(sj);
+        bool first = true;
+        if (want_slot != 1) {
+            sd_bus *bus = bridge_acquire_sys_bus(ctx);
+            if (bus) {
+                char modem[256] = {0};
+                if (find_primary_modem(bus, modem, sizeof(modem))) {
+                    sd_bus_error err = SD_BUS_ERROR_NULL;
+                    sd_bus_message *reply = NULL;
+                    if (sd_bus_call_method(bus, MM_SVC, modem, MM_MSG_IF, "List", &err, &reply, "") >= 0 &&
+                        sd_bus_message_enter_container(reply, 'a', "o") >= 0) {
+                        const char *sp = NULL;
+                        while (sd_bus_message_read_basic(reply, 'o', &sp) > 0) {
+                            if (!first) sbuf_append_char(&sb, ',');
+                            first = false;
+                            char *sj = read_sms_json_on_bus(bus, sp);
+                            sbuf_append(&sb, sj);
+                            free(sj);
+                        }
+                        sd_bus_message_exit_container(reply);
                     }
-                    sd_bus_message_exit_container(reply);
+                    sd_bus_message_unref(reply);
+                    sd_bus_error_free(&err);
                 }
-                sd_bus_message_unref(reply);
-                sd_bus_error_free(&err);
+                bridge_release_sys_bus(ctx);
             }
-            bridge_release_sys_bus(ctx);
+        }
+        if (want_slot != 0) {
+            bridge_dsds_sms_list_json(&sb, &first);
         }
         sbuf_append_char(&sb, ']');
         bridge_client_send_ok(c, id, sb.data);
@@ -5459,34 +5636,47 @@ void bridge_hal_handle(bridge_ctx_t *ctx, bridge_client_t *c, int64_t id,
     }
 
     if (strcmp(cmd, "sms_send") == 0) {
-        char number[64] = {0}, text[1024] = {0};
-        if (!json_get_string(req_json, "number", number, sizeof(number)) ||
-            !json_get_string(req_json, "text", text, sizeof(text))) {
-            bridge_client_send_err(c, id, "missing number or text");
-            return;
-        }
-        sd_bus *bus = bridge_acquire_sys_bus(ctx);
-        if (!bus) { bridge_client_send_err(c, id, "no system bus"); return; }
-        char modem[256] = {0};
+        int slot = 0;
+        json_get_int(req_json, "slot", &slot);
+        char number[64] = {0}, text[1024] = {0}, pdu_hex[768] = {0};
+        json_get_string(req_json, "number", number, sizeof(number));
+        json_get_string(req_json, "text", text, sizeof(text));
+        json_get_string(req_json, "pduHex", pdu_hex, sizeof(pdu_hex));
+
         bool ok = false;
-        if (find_primary_modem(bus, modem, sizeof(modem))) {
-            sd_bus_error err = SD_BUS_ERROR_NULL;
-            sd_bus_message *reply = NULL;
-            if (sd_bus_call_method(bus, MM_SVC, modem, MM_MSG_IF, "Create",
-                                   &err, &reply, "a{sv}", 2, "number", "s", number, "text", "s", text) >= 0 && reply) {
-                const char *sp = NULL;
-                if (sd_bus_message_read(reply, "o", &sp) >= 0 && sp) {
-                    sd_bus_error serr = SD_BUS_ERROR_NULL;
-                    sd_bus_message *srep = NULL;
-                    ok = (sd_bus_call_method(bus, MM_SVC, sp, MM_SMS_IF, "Send", &serr, &srep, "") >= 0);
-                    sd_bus_message_unref(srep);
-                    sd_bus_error_free(&serr);
-                }
+        if (slot == 1) {
+            if (!pdu_hex[0] && (!number[0] || !text[0])) {
+                bridge_client_send_err(c, id, "missing pduHex or number/text");
+                return;
             }
-            sd_bus_message_unref(reply);
-            sd_bus_error_free(&err);
+            ok = bridge_dsds_sms_send(number, text, pdu_hex);
+        } else {
+            if (!number[0] || !text[0]) {
+                bridge_client_send_err(c, id, "missing number or text");
+                return;
+            }
+            sd_bus *bus = bridge_acquire_sys_bus(ctx);
+            if (!bus) { bridge_client_send_err(c, id, "no system bus"); return; }
+            char modem[256] = {0};
+            if (find_primary_modem(bus, modem, sizeof(modem))) {
+                sd_bus_error err = SD_BUS_ERROR_NULL;
+                sd_bus_message *reply = NULL;
+                if (sd_bus_call_method(bus, MM_SVC, modem, MM_MSG_IF, "Create",
+                                       &err, &reply, "a{sv}", 2, "number", "s", number, "text", "s", text) >= 0 && reply) {
+                    const char *sp = NULL;
+                    if (sd_bus_message_read(reply, "o", &sp) >= 0 && sp) {
+                        sd_bus_error serr = SD_BUS_ERROR_NULL;
+                        sd_bus_message *srep = NULL;
+                        ok = (sd_bus_call_method(bus, MM_SVC, sp, MM_SMS_IF, "Send", &serr, &srep, "") >= 0);
+                        sd_bus_message_unref(srep);
+                        sd_bus_error_free(&serr);
+                    }
+                }
+                sd_bus_message_unref(reply);
+                sd_bus_error_free(&err);
+            }
+            bridge_release_sys_bus(ctx);
         }
-        bridge_release_sys_bus(ctx);
         if (ok) bridge_client_send_ok(c, id, NULL);
         else bridge_client_send_err(c, id, "sms send failed");
         return;
@@ -5498,18 +5688,22 @@ void bridge_hal_handle(bridge_ctx_t *ctx, bridge_client_t *c, int64_t id,
             bridge_client_send_err(c, id, "missing path");
             return;
         }
-        sd_bus *bus = bridge_acquire_sys_bus(ctx);
-        if (!bus) { bridge_client_send_err(c, id, "no system bus"); return; }
-        char modem[256] = {0};
         bool ok = false;
-        if (find_primary_modem(bus, modem, sizeof(modem))) {
-            sd_bus_error err = SD_BUS_ERROR_NULL;
-            sd_bus_message *reply = NULL;
-            ok = (sd_bus_call_method(bus, MM_SVC, modem, MM_MSG_IF, "Delete", &err, &reply, "o", path) >= 0);
-            sd_bus_message_unref(reply);
-            sd_bus_error_free(&err);
+        if (bridge_dsds_is_slot2_sms_path(path)) {
+            ok = bridge_dsds_sms_delete(path);
+        } else {
+            sd_bus *bus = bridge_acquire_sys_bus(ctx);
+            if (!bus) { bridge_client_send_err(c, id, "no system bus"); return; }
+            char modem[256] = {0};
+            if (find_primary_modem(bus, modem, sizeof(modem))) {
+                sd_bus_error err = SD_BUS_ERROR_NULL;
+                sd_bus_message *reply = NULL;
+                ok = (sd_bus_call_method(bus, MM_SVC, modem, MM_MSG_IF, "Delete", &err, &reply, "o", path) >= 0);
+                sd_bus_message_unref(reply);
+                sd_bus_error_free(&err);
+            }
+            bridge_release_sys_bus(ctx);
         }
-        bridge_release_sys_bus(ctx);
         if (ok) bridge_client_send_ok(c, id, NULL);
         else bridge_client_send_err(c, id, "sms delete failed");
         return;
@@ -6331,46 +6525,58 @@ void bridge_hal_handle(bridge_ctx_t *ctx, bridge_client_t *c, int64_t id,
     }
 
     if (strcmp(cmd, "mobile_data_status") == 0) {
-        sd_bus *bus = bridge_acquire_sys_bus(ctx);
+        dsds_data_state_t data_st;
+        bridge_dsds_read_data_state(&data_st);
+
         int enabled = 0;
         bool connected = false;
         char iface[64] = {0}, ip[64] = {0}, apn[128] = {0};
+        sd_bus *bus = bridge_acquire_sys_bus(ctx);
         if (bus) {
             sd_bus_error err = SD_BUS_ERROR_NULL;
             sd_bus_get_property_trivial(bus, NM_SVC, NM_PATH, NM_IFACE, "WwanEnabled", &err, 'b', &enabled);
             sd_bus_error_free(&err);
-            char dev[256] = {0};
-            if (find_nm_device(bus, NM_DEV_MODEM, dev, sizeof(dev))) {
-                uint32_t st = 0;
-                sd_bus_get_property_trivial(bus, NM_SVC, dev, NM_DEV_IF, "State", &err, 'u', &st);
-                sd_bus_error_free(&err);
-                connected = (st == 100);
-                char *ifstr = NULL;
-                if (sd_bus_get_property_string(bus, NM_SVC, dev, NM_DEV_IF, "IpInterface", &err, &ifstr) >= 0 && ifstr) {
-                    snprintf(iface, sizeof(iface), "%s", ifstr);
-                    free(ifstr);
+            if (data_st.preferred_data_slot == 0) {
+                char dev[256] = {0};
+                if (find_nm_device(bus, NM_DEV_MODEM, dev, sizeof(dev))) {
+                    uint32_t st = 0;
+                    sd_bus_get_property_trivial(bus, NM_SVC, dev, NM_DEV_IF, "State", &err, 'u', &st);
+                    sd_bus_error_free(&err);
+                    connected = (st == 100);
+                    char *ifstr = NULL;
+                    if (sd_bus_get_property_string(bus, NM_SVC, dev, NM_DEV_IF, "IpInterface", &err, &ifstr) >= 0 && ifstr) {
+                        snprintf(iface, sizeof(iface), "%s", ifstr);
+                        free(ifstr);
+                    }
+                    sd_bus_error_free(&err);
+                    char ip4[256] = {0};
+                    if (read_prop_object_path(bus, NM_SVC, dev, NM_DEV_IF, "Ip4Config", ip4, sizeof(ip4)) && ip4[0]) {
+                        read_ip4_address(bus, ip4, ip, sizeof(ip), NULL);
+                    }
                 }
-                sd_bus_error_free(&err);
-                char ip4[256] = {0};
-                if (read_prop_object_path(bus, NM_SVC, dev, NM_DEV_IF, "Ip4Config", ip4, sizeof(ip4)) && ip4[0]) {
-                    read_ip4_address(bus, ip4, ip, sizeof(ip), NULL);
+                char modem[256] = {0};
+                if (find_primary_modem(bus, modem, sizeof(modem))) {
+                    bool bconn = false;
+                    char bif[64] = {0}, bip[64] = {0};
+                    read_mm_bearer_info(bus, modem, &bconn, bif, sizeof(bif), apn, sizeof(apn), bip, sizeof(bip));
+                    if (bconn) connected = true;
+                    if (!iface[0] && bif[0]) snprintf(iface, sizeof(iface), "%s", bif);
+                    if (!ip[0] && bip[0]) snprintf(ip, sizeof(ip), "%s", bip);
                 }
-            }
-            char modem[256] = {0};
-            if (find_primary_modem(bus, modem, sizeof(modem))) {
-                bool bconn = false;
-                char bif[64] = {0}, bip[64] = {0};
-                read_mm_bearer_info(bus, modem, &bconn, bif, sizeof(bif), apn, sizeof(apn), bip, sizeof(bip));
-                if (bconn) connected = true;
-                if (!iface[0] && bif[0]) snprintf(iface, sizeof(iface), "%s", bif);
-                if (!ip[0] && bip[0]) snprintf(ip, sizeof(ip), "%s", bip);
             }
             bridge_release_sys_bus(ctx);
         }
+        if (data_st.preferred_data_slot == 1) {
+            connected = data_st.slot2_connected;
+            snprintf(iface, sizeof(iface), "%s", data_st.slot2_iface);
+            snprintf(ip, sizeof(ip), "%s", data_st.slot2_ipv4);
+            snprintf(apn, sizeof(apn), "%s", data_st.slot2_apn);
+        }
         sbuf_t sb;
-        sbuf_init(&sb, 256);
-        sbuf_printf(&sb, "\"enabled\":%s,\"connected\":%s,\"interface\":",
-                    enabled ? "true" : "false", connected ? "true" : "false");
+        sbuf_init(&sb, 320);
+        sbuf_printf(&sb, "\"enabled\":%s,\"connected\":%s,\"preferredDataSlot\":%d,\"interface\":",
+                    enabled ? "true" : "false", connected ? "true" : "false",
+                    data_st.preferred_data_slot);
         sbuf_append_json_str(&sb, iface);
         sbuf_append(&sb, ",\"ip\":");
         sbuf_append_json_str(&sb, ip);
@@ -6386,9 +6592,16 @@ void bridge_hal_handle(bridge_ctx_t *ctx, bridge_client_t *c, int64_t id,
         strcmp(cmd, "modem_set_data_enabled") == 0) {
         bool en = false;
         json_get_bool(req_json, "enabled", &en);
-        if (nm_set_bool_prop(ctx, "WwanEnabled", en)) {
-            if (en) {
-                /* Best-effort immediate NM activation so cellular recovers fast after airplane mode */
+        dsds_data_state_t data_st;
+        bridge_dsds_read_data_state(&data_st);
+
+        bool ok = bridge_dsds_set_data_enabled(ctx, en);
+        if (!ok) {
+            ok = nm_set_bool_prop(ctx, "WwanEnabled", en);
+        }
+        if (ok) {
+            if (en && data_st.preferred_data_slot == 0) {
+                /* Best-effort immediate NM activation only when Slot 1 is the preferred data SIM */
                 sd_bus *bus = bridge_acquire_sys_bus(ctx);
                 if (bus) {
                     sd_bus_error err = SD_BUS_ERROR_NULL;
@@ -6415,9 +6628,10 @@ void bridge_hal_handle(bridge_ctx_t *ctx, bridge_client_t *c, int64_t id,
                     bridge_release_sys_bus(ctx);
                 }
             }
+            bridge_dbus_trigger_modem_refresh(ctx);
             bridge_client_send_ok(c, id, NULL);
         } else {
-            bridge_client_send_err(c, id, "NM WwanEnabled failed");
+            bridge_client_send_err(c, id, "WWAN data enable toggle failed");
         }
         return;
     }
