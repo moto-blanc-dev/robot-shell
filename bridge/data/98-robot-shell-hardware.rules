@@ -1,0 +1,17 @@
+# Motorola Razr Fold (blanc) Dual-DSI Backlight & Dual-LED Camera Flash permissions
+ACTION=="add|change", SUBSYSTEM=="backlight", KERNEL=="9ac0000.dsi.0|9ac3000.dsi.0", RUN+="/usr/bin/chgrp video /sys%p/brightness /sys%p/bl_power", RUN+="/usr/bin/chmod 0664 /sys%p/brightness /sys%p/bl_power"
+ACTION=="add|change", SUBSYSTEM=="leds", KERNEL=="white:flash-1|amber:flash-0", RUN+="/usr/bin/chgrp video /sys%p/brightness /sys%p/flash_strobe /sys%p/flash_timeout", RUN+="/usr/bin/chmod 0664 /sys%p/brightness /sys%p/flash_strobe /sys%p/flash_timeout"
+
+# Mainline force-feedback haptics (EV_FF, e.g. qcom-spmi-haptics / qcom-hv-haptics) & LED vibrator permissions
+ACTION=="add|change", SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="*haptics*|*Haptics*|*vibrator*|*Vibrator*", GROUP="wheel", MODE="0660", TAG+="uaccess"
+ACTION=="add|change", SUBSYSTEM=="leds", KERNEL=="vibrator", RUN+="/bin/sh -c 'for f in duration activate brightness; do [ -e /sys%p/$$f ] && chgrp wheel /sys%p/$$f && chmod 0664 /sys%p/$$f; done'"
+
+# Qualcomm Iris VPU40 stateful V4L2 M2M hardware video decoder & encoder + system DMA-BUF heap
+# Installed as /usr/lib/udev/rules.d/99-zz-robot-shell-hardware.rules so MODE="0666" sorts
+# strictly after /etc/udev/rules.d/99-blanc-hw.rules (which sets video4linux|dma_heap to 0660).
+ACTION=="add|change", SUBSYSTEM=="video4linux", ATTR{name}=="qcom-iris-decoder", SYMLINK+="video-dec0", GROUP="video", MODE="0666"
+ACTION=="add|change", SUBSYSTEM=="video4linux", ATTR{name}=="qcom-iris-encoder", SYMLINK+="video-enc0", GROUP="video", MODE="0666"
+ACTION=="add|change", SUBSYSTEM=="dma_heap", KERNEL=="system", GROUP="video", MODE="0666"
+
+# STMicroelectronics ST21NFC char device (/dev/st21nfc, misc) for Android nfc HAL (UID 1027)
+ACTION=="add|change", SUBSYSTEM=="misc", KERNEL=="st21nfc", MODE="0666"

@@ -1,0 +1,13 @@
+# Robot Shell v1.0.0 (LineageOS 23.2 on Mainline Wayland) greetd configuration
+# Configured automatically during installation (set `user` to the target desktop user).
+
+[terminal]
+vt = 1
+
+[initial_session]
+command = "/usr/bin/robot-shell-session"
+user = "blanc"
+
+[default_session]
+command = "/usr/bin/robot-shell-session"
+user = "blanc"

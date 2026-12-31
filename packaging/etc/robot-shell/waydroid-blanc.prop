@@ -1,0 +1,16 @@
+# Motorola Razr Fold (blanc) Waydroid base properties merged into /var/lib/waydroid/waydroid_base.prop
+# Preserves 100% original LineageOS 23.2 SurfaceFlinger + Adreno 829 Mesa/Turnip 120Hz rendering.
+
+persist.waydroid.multi_windows=false
+persist.waydroid.cursor_on_subsurface=false
+persist.waydroid.uevent=true
+persist.waydroid.suspend=false
+ro.surface_flinger.supports_background_blur=1
+ro.sf.lcd_density=420
+ro.hardware.hwcomposer=blanc
+ro.hardware.gralloc=minigbm_gbm_mesa
+gralloc.gbm.device=/dev/dri/renderD128
+ro.hardware.egl=mesa
+ro.hardware.vulkan=freedreno
+ro.audio.flinger_standbytime_ms=30000
+waydroid.stub_sensors_hal=false

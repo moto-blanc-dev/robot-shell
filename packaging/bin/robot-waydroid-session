@@ -1,0 +1,222 @@
+#!/usr/bin/env bash
+# Started inside robot-wm (--startup):
+#   1. Keeps robot-wm's physical WAYLAND_DISPLAY exclusive to LineageOS 23.2 Waydroid.
+#   2. Launches isolated headless robot-linux-compositor (wayland-linux + lazy XWayland)
+#      so every native Linux Wayland/Xorg app is managed by Android WM (LinuxHost).
+#   3. Propagates robot-linux-compositor's WAYLAND_DISPLAY/DISPLAY & Wayland+X11 toolkit
+#      env to systemd --user, D-Bus activation, and robot-linux-bridge.
+set -euo pipefail
+
+export XDG_SESSION_TYPE="${XDG_SESSION_TYPE:-wayland}"
+export XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-RobotShell}"
+export XDG_SESSION_DESKTOP="${XDG_SESSION_DESKTOP:-robot-shell}"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export ROBOT_WM_SOCKET="${ROBOT_WM_SOCKET:-${XDG_RUNTIME_DIR}/robot-wm.sock}"
+export ROBOT_BRIDGE_DIR="${ROBOT_BRIDGE_DIR:-/run/robot-bridge}"
+export ROBOT_LINUX_WM_SOCKET="${ROBOT_LINUX_WM_SOCKET:-${ROBOT_BRIDGE_DIR}/linux-wm.sock}"
+export ROBOT_LINUX_WAYLAND_DISPLAY="${ROBOT_LINUX_WAYLAND_DISPLAY:-wayland-linux}"
+export ROBOT_LINUX_ENV_FILE="${ROBOT_LINUX_ENV_FILE:-${XDG_RUNTIME_DIR}/robot-linux-compositor.env}"
+
+if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" && -S "${XDG_RUNTIME_DIR}/bus" ]]; then
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
+fi
+
+# Wait briefly for robot-wm socket & physical WAYLAND_DISPLAY
+for _ in $(seq 1 50); do
+    [[ -S "${ROBOT_WM_SOCKET}" && -n "${WAYLAND_DISPLAY:-}" ]] && break
+    sleep 0.1
+done
+
+# Save robot-wm's physical Wayland socket EXCLUSIVELY for Waydroid
+export ROBOT_WM_WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}"
+
+LINUX_COMP_PID=""
+BRIDGE_PID=""
+POLKIT_RELAY_PID=""
+IME_PID=""
+WAYDROID_PID=""
+
+cleanup() {
+    set +e
+    if command -v waydroid >/dev/null 2>&1; then
+        WAYLAND_DISPLAY="${ROBOT_WM_WAYLAND_DISPLAY}" waydroid session stop >/dev/null 2>&1 || true
+    fi
+    if [[ -n "${WAYDROID_PID}" ]]; then
+        kill "${WAYDROID_PID}" 2>/dev/null || true
+    fi
+    if [[ -n "${LINUX_COMP_PID}" ]]; then
+        kill -TERM "${LINUX_COMP_PID}" 2>/dev/null || true
+        for _ in $(seq 1 20); do
+            kill -0 "${LINUX_COMP_PID}" 2>/dev/null || break
+            sleep 0.1
+        done
+        kill -KILL "${LINUX_COMP_PID}" 2>/dev/null || true
+    fi
+    if [[ -n "${POLKIT_RELAY_PID}" ]]; then
+        kill "${POLKIT_RELAY_PID}" 2>/dev/null || true
+    fi
+    if [[ -n "${IME_PID}" ]]; then
+        kill "${IME_PID}" 2>/dev/null || true
+    fi
+    if [[ -n "${BRIDGE_PID}" ]]; then
+        kill "${BRIDGE_PID}" 2>/dev/null || true
+    fi
+}
+trap cleanup EXIT INT TERM
+
+# Start isolated headless Wayland + lazy XWayland compositor for native Linux apps
+mkdir -p "${ROBOT_BRIDGE_DIR}" 2>/dev/null || true
+if [[ -x /usr/bin/robot-linux-compositor ]]; then
+    rm -f "${ROBOT_LINUX_ENV_FILE}"
+    env -u WAYLAND_DISPLAY -u DISPLAY \
+        /usr/bin/robot-linux-compositor \
+        --socket "${ROBOT_LINUX_WM_SOCKET}" \
+        --wayland-display "${ROBOT_LINUX_WAYLAND_DISPLAY}" \
+        --env-file "${ROBOT_LINUX_ENV_FILE}" &
+    LINUX_COMP_PID=$!
+
+    for _ in $(seq 1 50); do
+        [[ -S "${ROBOT_LINUX_WM_SOCKET}" && -r "${ROBOT_LINUX_ENV_FILE}" ]] && break
+        kill -0 "${LINUX_COMP_PID}" 2>/dev/null || break
+        sleep 0.1
+    done
+fi
+
+# Read WAYLAND_DISPLAY & DISPLAY exported by robot-linux-compositor
+LINUX_WL_DISPLAY=""
+LINUX_X11_DISPLAY=""
+if [[ -r "${ROBOT_LINUX_ENV_FILE}" ]]; then
+    while IFS='=' read -r _k _v; do
+        case "${_k}" in ''|'#'*) continue ;; esac
+        _v="${_v%\"}"
+        _v="${_v#\"}"
+        _v="${_v%\'}"
+        _v="${_v#\'}"
+        case "${_k}" in
+            WAYLAND_DISPLAY) LINUX_WL_DISPLAY="${_v}" ;;
+            DISPLAY) LINUX_X11_DISPLAY="${_v}" ;;
+            ROBOT_LINUX_WM_SOCKET) [[ -n "${_v}" ]] && export ROBOT_LINUX_WM_SOCKET="${_v}" ;;
+        esac
+    done < "${ROBOT_LINUX_ENV_FILE}"
+fi
+
+# Configure Wayland-with-X11-fallback toolkit defaults and switch session WAYLAND_DISPLAY/DISPLAY
+# to robot-linux-compositor (NEVER expose robot-wm's physical wayland-0 to Linux apps).
+export GDK_BACKEND="wayland,x11"
+export QT_QPA_PLATFORM="wayland;xcb"
+export QT_WAYLAND_DISABLE_WINDOWDECORATION="1"
+export SDL_VIDEODRIVER="wayland,x11"
+export MOZ_ENABLE_WAYLAND="1"
+export ELECTRON_OZONE_PLATFORM_HINT="auto"
+export _JAVA_AWT_WM_NONREPARENTING="1"
+
+if [[ -n "${LINUX_WL_DISPLAY}" ]]; then
+    export WAYLAND_DISPLAY="${LINUX_WL_DISPLAY}"
+else
+    unset WAYLAND_DISPLAY
+fi
+if [[ -n "${LINUX_X11_DISPLAY}" ]]; then
+    export DISPLAY="${LINUX_X11_DISPLAY}"
+else
+    unset DISPLAY
+fi
+
+# Propagate robot-linux-compositor display, toolkit, Locale & IPC env into D-Bus and systemd --user
+IMPORT_VARS=(
+    XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_DESKTOP
+    ROBOT_WM_SOCKET ROBOT_WM_WAYLAND_DISPLAY ROBOT_BRIDGE_DIR
+    ROBOT_LINUX_WM_SOCKET ROBOT_LINUX_ENV_FILE LANG
+    GDK_BACKEND QT_QPA_PLATFORM QT_WAYLAND_DISABLE_WINDOWDECORATION
+    SDL_VIDEODRIVER MOZ_ENABLE_WAYLAND ELECTRON_OZONE_PLATFORM_HINT
+    _JAVA_AWT_WM_NONREPARENTING
+)
+[[ -n "${WAYLAND_DISPLAY:-}" ]] && IMPORT_VARS+=(WAYLAND_DISPLAY)
+[[ -n "${DISPLAY:-}" ]] && IMPORT_VARS+=(DISPLAY)
+
+if command -v dbus-update-activation-environment >/dev/null 2>&1 && [[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]]; then
+    dbus-update-activation-environment --systemd "${IMPORT_VARS[@]}" 2>/dev/null || true
+fi
+if command -v systemctl >/dev/null 2>&1 && [[ -S "${XDG_RUNTIME_DIR}/systemd/private" ]]; then
+    systemctl --user import-environment "${IMPORT_VARS[@]}" 2>/dev/null || true
+fi
+
+# Start robot-linux-bridge and robot-fcitx-ime (prefer systemd --user services so they auto-restart on failure)
+if command -v systemctl >/dev/null 2>&1 && [[ -S "${XDG_RUNTIME_DIR}/systemd/private" ]]; then
+    systemctl --user restart robot-linux-bridge.service 2>/dev/null || true
+    systemctl --user restart --no-block robot-fcitx-ime.service 2>/dev/null || true
+fi
+
+# Fallback to direct child if systemd user service did not bring up sys.sock
+for _ in $(seq 1 30); do
+    [[ -S "${ROBOT_BRIDGE_DIR}/sys.sock" ]] && break
+    sleep 0.1
+done
+if [[ ! -S "${ROBOT_BRIDGE_DIR}/sys.sock" ]] && [[ -x /usr/bin/robot-linux-bridge ]]; then
+    /usr/bin/robot-linux-bridge --socket-dir "${ROBOT_BRIDGE_DIR}" &
+    BRIDGE_PID=$!
+    for _ in $(seq 1 30); do
+        [[ -S "${ROBOT_BRIDGE_DIR}/sys.sock" ]] && break
+        sleep 0.1
+    done
+fi
+
+# Start session-scoped Polkit relay inside this Wayland session scope so Polkit requests
+# from processes in this session always reach robot-linux-bridge even when logind's
+# display session differs (idle when robot-linux-bridge already covers this session).
+if [[ -x /usr/bin/robot-linux-bridge ]]; then
+    /usr/bin/robot-linux-bridge --polkit-session-relay --socket-dir "${ROBOT_BRIDGE_DIR}" &
+    POLKIT_RELAY_PID=$!
+fi
+
+# Fallback to direct child only if systemd user service is not active or starting
+if [[ ! -S "${ROBOT_BRIDGE_DIR}/ime.sock" ]] && [[ -x /usr/bin/robot-fcitx-ime ]]; then
+    IME_UNIT_STATE=""
+    if command -v systemctl >/dev/null 2>&1 && [[ -S "${XDG_RUNTIME_DIR}/systemd/private" ]]; then
+        IME_UNIT_STATE="$(systemctl --user show -p ActiveState --value robot-fcitx-ime.service 2>/dev/null || true)"
+    fi
+    case "${IME_UNIT_STATE}" in
+        active|activating|reloading)
+            # Systemd user unit owns robot-fcitx-ime (loading ~355M dicts takes ~1s); do not spawn a duplicate
+            ;;
+        *)
+            /usr/bin/robot-fcitx-ime --socket "${ROBOT_BRIDGE_DIR}/ime.sock" &
+            IME_PID=$!
+            ;;
+    esac
+fi
+
+# Wait up to 15s for waydroid-container.service (started before robot-dm.service)
+if command -v systemctl >/dev/null 2>&1; then
+    for _ in $(seq 1 75); do
+        systemctl is-active --quiet waydroid-container.service 2>/dev/null && break
+        sleep 0.2
+    done
+fi
+
+# Ensure PipeWire PulseAudio socket exists for Android audio.primary.waydroid
+for _ in $(seq 1 25); do
+    [[ -S "${XDG_RUNTIME_DIR}/pulse/native" ]] && break
+    sleep 0.1
+done
+
+# Keep host PipeWire output sink unmuted at 100% (0 dB) so Android's own volume
+# controls drive the speakers with full dynamic range and audible touch clicks.
+if command -v wpctl >/dev/null 2>&1; then
+    for _ in $(seq 1 20); do
+        wpctl get-volume @DEFAULT_AUDIO_SINK@ >/dev/null 2>&1 && break
+        sleep 0.1
+    done
+    wpctl set-mute @DEFAULT_AUDIO_SINK@ 0 2>/dev/null || true
+    wpctl set-volume @DEFAULT_AUDIO_SINK@ 1.0 2>/dev/null || true
+fi
+
+# Launch Waydroid session & full LineageOS 23.2 UI EXCLUSIVELY over robot-wm's physical Wayland socket
+if command -v waydroid >/dev/null 2>&1 && [[ -f /var/lib/waydroid/waydroid.cfg ]]; then
+    env -u DISPLAY WAYLAND_DISPLAY="${ROBOT_WM_WAYLAND_DISPLAY}" waydroid show-full-ui &
+    WAYDROID_PID=$!
+    wait "${WAYDROID_PID}"
+else
+    echo "robot-waydroid-session: waydroid not initialized (/var/lib/waydroid/waydroid.cfg missing); keeping session alive." >&2
+    # Wait cleanly until robot-wm terminates us
+    while true; do sleep 60; done
+fi

@@ -1,0 +1,15 @@
+post_install() {
+    if [[ -d /run/systemd/system ]]; then
+        systemctl daemon-reload 2>/dev/null || true
+        systemctl enable blanc-splash.service 2>/dev/null || true
+        systemctl kill -s HUP systemd-logind 2>/dev/null || true
+    fi
+    if command -v udevadm >/dev/null 2>&1; then
+        udevadm control --reload-rules 2>/dev/null || true
+        udevadm trigger --subsystem-match=backlight --action=change 2>/dev/null || true
+    fi
+}
+
+post_upgrade() {
+    post_install
+}

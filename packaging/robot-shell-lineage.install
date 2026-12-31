@@ -1,0 +1,15 @@
+post_install() {
+    if [[ -d /run/systemd/system ]]; then
+        systemctl daemon-reload 2>/dev/null || true
+        systemctl enable robot-waydroid-init.service waydroid-container.service 2>/dev/null || true
+    fi
+    if [[ -x /usr/bin/robot-waydroid-configure ]]; then
+        if ! /usr/bin/robot-waydroid-configure; then
+            echo "WARNING: robot-waydroid-configure failed; Waydroid will retry on next boot." >&2
+        fi
+    fi
+}
+
+post_upgrade() {
+    post_install
+}

@@ -1,0 +1,16 @@
+post_install() {
+    if [[ -d /run/systemd/system ]]; then
+        systemctl daemon-reload 2>/dev/null || true
+    fi
+    cat <<'EOF'
+==> robot-shell-dm installed (/etc/greetd/robot-shell.toml + robot-dm.service).
+    Enable as display-manager.service:
+      sudo systemctl enable --force robot-dm.service
+EOF
+}
+
+post_upgrade() {
+    if [[ -d /run/systemd/system ]]; then
+        systemctl daemon-reload 2>/dev/null || true
+    fi
+}

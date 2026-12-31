@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Robot Shell (Wayland)
+Comment=LineageOS 23.2 on Mainline Wayland (wlroots 0.20 + Waydroid)
+Exec=/usr/bin/robot-shell-session
+TryExec=/usr/bin/robot-wm
+Type=Application
+DesktopNames=RobotShell

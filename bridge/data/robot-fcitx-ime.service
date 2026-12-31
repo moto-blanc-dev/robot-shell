@@ -1,0 +1,15 @@
+[Unit]
+Description=Robot Fcitx5 / LibIME Chinese Pinyin Engine for LineageOS LatinIME
+Documentation=file:///usr/share/doc/robot-shell/BRIDGE-PROTOCOL.md
+After=robot-linux-bridge.service
+
+[Service]
+Type=notify
+ExecStart=/usr/bin/robot-fcitx-ime --socket /run/robot-bridge/ime.sock
+Restart=on-failure
+RestartSec=200ms
+NoNewPrivileges=yes
+Slice=session.slice
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Idempotent setup helper for [archlinuxcn] repository and yay AUR helper on Arch Linux aarch64.
+set -euo pipefail
+
+MIRROR_URL="${1:-https://repo.archlinuxcn.org/\$arch}"
+PACMAN_CONF="/etc/pacman.conf"
+
+if [[ "$(id -u)" -ne 0 ]]; then
+    echo "ERROR: robot-archlinuxcn-setup must run as root." >&2
+    exit 1
+fi
+
+echo "==> Checking [archlinuxcn] configuration in ${PACMAN_CONF}..."
+if ! grep -Eq '^[[:space:]]*\[archlinuxcn\][[:space:]]*$' "${PACMAN_CONF}"; then
+    cp -a "${PACMAN_CONF}" "${PACMAN_CONF}.bak.$(date +%Y%m%d%H%M%S)"
+    {
+        echo ""
+        echo "[archlinuxcn]"
+        echo "Server = ${MIRROR_URL}"
+    } >> "${PACMAN_CONF}"
+    echo "==> Added [archlinuxcn] (${MIRROR_URL}) to ${PACMAN_CONF}"
+else
+    echo "==> [archlinuxcn] is already configured in ${PACMAN_CONF}"
+fi
+
+echo "==> Ensuring Arch Linux keyring keys are populated..."
+if ! pacman-key --list-keys "felixonmars@archlinux.org" >/dev/null 2>&1; then
+    pacman-key --populate archlinux
+fi
+
+if pacman-key --list-keys "farseerfc@archlinux.org" >/dev/null 2>&1; then
+    pacman-key --lsign-key "farseerfc@archlinux.org" >/dev/null 2>&1 || true
+fi
+
+echo "==> Syncing databases and installing archlinuxcn-keyring..."
+pacman -Sy --noconfirm --needed --color never archlinuxcn-keyring
+pacman-key --populate archlinuxcn
+
+echo "==> Installing yay and AUR build prerequisites (git, base-devel)..."
+pacman -S --noconfirm --needed --color never git base-devel yay
+
+echo "==> Verification:"
+yay --version
+echo "==> Done! yay@archlinuxcn is ready."

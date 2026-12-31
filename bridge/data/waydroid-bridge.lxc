@@ -1,0 +1,30 @@
+# Waydroid LXC drop-in for robot-linux-bridge & robot-linux-compositor sockets
+# (/run/robot-bridge/{auth,sys,hal,camera,bt-hci,ime,linux-wm}.sock), writable /metadata,
+# shared Linux home, and dedicated cellular veth (rmnet0) on waydroid0.
+# Include from /var/lib/waydroid/lxc/waydroid/config:
+#   lxc.include = /etc/robot-shell/waydroid-bridge.lxc
+lxc.mount.entry = tmpfs metadata tmpfs nosuid,nodev,mode=0755 0 0
+lxc.mount.entry = /run/robot-bridge run/robot-bridge none rbind,create=dir,optional 0 0
+lxc.mount.entry = /home/hcg run/linux-home none rbind,create=dir,optional 0 0
+# Shared USB FunctionFS endpoints (/dev/usb-ffs/{adb,mtp,ptp}) and shared OTG USB storage
+# (rslave propagation ensures host-mounted USB drives appear live inside every Android process)
+lxc.mount.entry = /dev/usb-ffs dev/usb-ffs none rbind,rslave,create=dir,optional 0 0
+lxc.mount.entry = /run/robot-usb-storage run/robot-usb-storage none rbind,rslave,create=dir,optional 0 0
+# Qualcomm Iris VPU40 hardware video codec (stable udev symlinks + fallback indices) & system DMA-BUF heap
+lxc.mount.entry = /dev/video-dec0 dev/video-dec0 none bind,create=file,optional 0 0
+lxc.mount.entry = /dev/video-enc0 dev/video-enc0 none bind,create=file,optional 0 0
+lxc.mount.entry = /dev/video15 dev/video15 none bind,create=file,optional 0 0
+lxc.mount.entry = /dev/video16 dev/video16 none bind,create=file,optional 0 0
+lxc.mount.entry = /dev/dma_heap/system dev/dma_heap/system none bind,create=file,optional 0 0
+# STMicroelectronics ST21NFC char device (drivers/nfc/st21nfc.c) for native Android NfcNci / ST HAL
+lxc.mount.entry = /dev/st21nfc dev/st21nfc none bind,create=file,optional 0 0
+
+# Dedicated cellular veth interface on waydroid0 for Android IRadioData (rmnet0).
+# Container-side IPv4 assigned by Android netd/DataNetwork: 192.168.240.200/24
+# Gateway & DNS: 192.168.240.1 (waydroid0 bridge + host NAT masquerade)
+lxc.net.1.type = veth
+lxc.net.1.flags = up
+lxc.net.1.link = waydroid0
+lxc.net.1.name = rmnet0
+lxc.net.1.hwaddr = 00:16:3e:f9:d3:04
+lxc.net.1.mtu = 1500

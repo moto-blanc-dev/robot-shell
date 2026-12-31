@@ -1,0 +1,28 @@
+[Unit]
+Description=Robot Shell Wayland Display Manager (greetd + LineageOS 23.2 Waydroid)
+Documentation=file:///usr/share/doc/robot-shell/PROTOCOL.md
+After=systemd-user-sessions.service plymouth-quit-wait.service seatd.service
+After=robot-waydroid-init.service waydroid-container.service
+After=getty@tty1.service
+Wants=robot-waydroid-init.service waydroid-container.service robot-bt-hci.service
+Conflicts=getty@tty1.service
+StartLimitIntervalSec=30
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStartPre=-/usr/bin/systemctl stop blanc-splash.service
+ExecStartPre=-/usr/bin/pkill -TERM -x blanc-splash
+ExecStart=/usr/bin/greetd --config /etc/greetd/robot-shell.toml
+Restart=always
+RestartSec=1
+IgnoreSIGPIPE=no
+SendSIGHUP=no
+TimeoutStopSec=8s
+KeyringMode=shared
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+Alias=display-manager.service
+WantedBy=graphical.target

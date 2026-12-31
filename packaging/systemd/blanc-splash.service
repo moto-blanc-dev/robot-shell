@@ -1,0 +1,18 @@
+[Unit]
+Description=Blanc Fold-Aware Boot Splash
+DefaultDependencies=no
+After=systemd-udevd.service
+Conflicts=shutdown.target
+Before=shutdown.target
+IgnoreOnIsolate=yes
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/blanc-splash /usr/share/blanc/boot-logo.bmp
+KillSignal=SIGTERM
+TimeoutStopSec=2s
+StandardOutput=null
+StandardError=journal
+
+[Install]
+WantedBy=sysinit.target

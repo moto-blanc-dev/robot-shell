@@ -1,0 +1,14 @@
+[Unit]
+Description=Robot Shell Waydroid LineageOS 23.2 Initialization
+Documentation=file:///usr/share/doc/robot-shell/BRIDGE-PROTOCOL.md
+DefaultDependencies=no
+After=local-fs.target systemd-tmpfiles-setup.service
+Before=waydroid-container.service robot-dm.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/robot-waydroid-configure
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

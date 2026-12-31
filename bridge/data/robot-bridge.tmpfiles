@@ -1,0 +1,5 @@
+# Runtime socket directory shared between host robot-linux-bridge, robot-linux-compositor (linux-wm.sock), and Waydroid LXC
+d /run/robot-bridge 0755 hcg wheel -
+# Shared USB OTG storage root (MS_SHARED on host, rslave-mounted into Waydroid LXC) and Linux user alias dir
+d /run/robot-usb-storage 0755 root root -
+d /run/media/hcg 0755 hcg wheel -

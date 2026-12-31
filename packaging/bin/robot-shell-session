@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# Robot Shell v1.0.0 Wayland Session Launcher for Motorola Razr Fold (blanc).
+# Starts slim robot-wm (120Hz foldable wlroots 0.20 hardware host) and launches
+# robot-waydroid-session (robot-linux-bridge + LineageOS 23.2 Waydroid full UI).
+set -euo pipefail
+
+export XDG_SESSION_TYPE="wayland"
+export XDG_CURRENT_DESKTOP="RobotShell"
+export XDG_SESSION_DESKTOP="robot-shell"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+mkdir -p "${XDG_RUNTIME_DIR}"
+
+# Load real Linux system / user locale (configured via systemd-localed / Settings bridge)
+for _loc_file in /etc/locale.conf "${HOME}/.config/environment.d/90-robot-locale.conf"; do
+    if [[ -r "${_loc_file}" ]]; then
+        while IFS='=' read -r _k _v; do
+            case "${_k}" in
+                LANG|LC_ALL|LC_CTYPE|LC_TIME|LC_MESSAGES|LANGUAGE)
+                    _v="${_v%\"}"
+                    _v="${_v#\"}"
+                    [[ -n "${_v}" ]] && export "${_k}=${_v}"
+                    ;;
+            esac
+        done < "${_loc_file}"
+    fi
+done
+
+if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" && -S "${XDG_RUNTIME_DIR}/bus" ]]; then
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
+fi
+
+export ROBOT_WM_SOCKET="${ROBOT_WM_SOCKET:-${XDG_RUNTIME_DIR}/robot-wm.sock}"
+export ROBOT_BRIDGE_DIR="${ROBOT_BRIDGE_DIR:-/run/robot-bridge}"
+
+export QT_QPA_PLATFORM="wayland;xcb"
+export QT_WAYLAND_DISABLE_WINDOWDECORATION="1"
+export GDK_BACKEND="wayland,x11"
+export SDL_VIDEODRIVER="wayland,x11"
+export MOZ_ENABLE_WAYLAND="1"
+export ELECTRON_OZONE_PLATFORM_HINT="auto"
+export _JAVA_AWT_WM_NONREPARENTING="1"
+unset GTK_IM_MODULE QT_IM_MODULE QT_IM_MODULES SDL_IM_MODULE GLFW_IM_MODULE XMODIFIERS INPUT_METHOD IMSETTINGS_MODULE DefaultIMModule
+
+WM_ARGS=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --xwayland|-x|--debug|-d|--debug-touch)
+            WM_ARGS+=("$1")
+            shift
+            ;;
+        -t|--idle-timeout|-W|--width|-H|--height)
+            WM_ARGS+=("$1" "${2:-}")
+            shift 2
+            ;;
+        *)
+            shift
+            ;;
+    esac
+done
+
+# Ensure PipeWire + PipeWire-Pulse + WirePlumber user audio/camera services are active
+if command -v systemctl >/dev/null 2>&1 && [[ -S "${XDG_RUNTIME_DIR}/systemd/private" ]]; then
+    systemctl --user start --no-block pipewire.socket pipewire-pulse.socket wireplumber.service 2>/dev/null || true
+fi
+
+# When starting live on DRM/KMS (never in headless mode), ensure OLED backlight isn't left blanked
+if [[ "${WLR_BACKENDS:-}" != *headless* ]]; then
+    for bl in /sys/class/backlight/9ac0000.dsi.0 /sys/class/backlight/9ac3000.dsi.0; do
+        if [[ -d "${bl}" ]]; then
+            if [[ -w "${bl}/bl_power" ]] && [[ "$(cat "${bl}/bl_power" 2>/dev/null || echo 0)" != "0" ]]; then
+                echo 0 > "${bl}/bl_power" 2>/dev/null || true
+            fi
+            if [[ -w "${bl}/brightness" ]] && [[ "$(cat "${bl}/brightness" 2>/dev/null || echo 1)" == "0" ]]; then
+                max_b="$(cat "${bl}/max_brightness" 2>/dev/null || echo 15600)"
+                echo $(( max_b * 35 / 100 )) > "${bl}/brightness" 2>/dev/null || true
+            fi
+        fi
+    done
+fi
+
+exec /usr/bin/robot-wm \
+    --socket "${ROBOT_WM_SOCKET}" \
+    "${WM_ARGS[@]}" \
+    --startup "/usr/bin/robot-waydroid-session"

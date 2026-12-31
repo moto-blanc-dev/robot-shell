@@ -1,0 +1,500 @@
+#!/usr/bin/env bash
+# Idempotent root setup helper for Robot Shell v1.0.0 LineageOS 23.2 Waydroid on blanc.
+# Invoked automatically by robot-waydroid-init.service on boot (before waydroid-container.service)
+# and by robot-shell-lineage.install when binderfs is already active.
+#
+# CRITICAL: Upstream `waydroid init -f` stops a running container, regenerates
+# `/var/lib/waydroid/lxc/waydroid/config` and `/var/lib/waydroid/waydroid_base.prop`
+# (wiping blanc's `waydroid-bridge.lxc` include and `waydroid-blanc.prop` overrides),
+# and IMMEDIATELY restarts the container BEFORE returning. That premature restart
+# boots Android with `ro.hardware.gralloc=gbm`, no `hwcomposer=blanc`, and no
+# `/run/robot-bridge`, putting SurfaceFlinger into an infinite SIGABRT crash loop.
+#
+# Therefore, whenever re-initialization is required, we MUST:
+#   1. Save any active Waydroid session and stop the container BEFORE `waydroid init`
+#      (so `waydroid init` sees status == STOPPED and will NOT auto-start).
+#   2. Run `waydroid init -i "${IMAGES_DIR}" -f` while STOPPED.
+#   3. Clear stale Android `package_cache` safely while STOPPED.
+#   4. Re-apply `waydroid-bridge.lxc` and `waydroid-blanc.prop` (into both
+#      `waydroid.cfg [properties]` and `waydroid_base.prop`) and verify them.
+#   5. Only AFTER verification passes, update the stamp and restart the saved session.
+set -euo pipefail
+
+IMAGES_DIR="/usr/share/waydroid-extra/images"
+WAYDROID_DIR="/var/lib/waydroid"
+WAYDROID_CFG="${WAYDROID_DIR}/waydroid.cfg"
+LXC_DIR="${WAYDROID_DIR}/lxc"
+LXC_CFG="${LXC_DIR}/waydroid/config"
+BASE_PROP="${WAYDROID_DIR}/waydroid_base.prop"
+ROOTFS_DIR="${WAYDROID_DIR}/rootfs"
+BRIDGE_LXC="/etc/robot-shell/waydroid-bridge.lxc"
+BLANC_PROP="/etc/robot-shell/waydroid-blanc.prop"
+STAMP_SRC="${IMAGES_DIR}/robot-lineage-version.txt"
+STAMP_DST="${WAYDROID_DIR}/.robot-lineage-version"
+
+FORCE_INIT=0
+NO_RESTART=0
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -f|--force)
+            FORCE_INIT=1
+            shift
+            ;;
+        --no-restart)
+            NO_RESTART=1
+            shift
+            ;;
+        -h|--help)
+            echo "Usage: $0 [-f|--force] [--no-restart]"
+            exit 0
+            ;;
+        *)
+            echo "robot-waydroid-configure: unknown argument: $1" >&2
+            exit 2
+            ;;
+    esac
+done
+
+if [[ "$(id -u)" -ne 0 ]]; then
+    echo "robot-waydroid-configure: must be run as root" >&2
+    exit 1
+fi
+
+SAVED_SESSION_FILE=""
+STAMP_TMP=""
+cleanup_tmp() {
+    [[ -n "${SAVED_SESSION_FILE}" && -f "${SAVED_SESSION_FILE}" ]] && rm -f "${SAVED_SESSION_FILE}" || true
+    [[ -n "${STAMP_TMP}" && -f "${STAMP_TMP}" ]] && rm -f "${STAMP_TMP}" || true
+}
+trap cleanup_tmp EXIT
+
+# Ensure runtime bridge socket dir and /etc/blanc-fold.conf permissions
+if command -v systemd-tmpfiles >/dev/null 2>&1; then
+    systemd-tmpfiles --create /usr/lib/tmpfiles.d/robot-bridge.conf /usr/lib/tmpfiles.d/robot-shell.conf 2>/dev/null || true
+fi
+if [[ -f /etc/blanc-fold.conf ]]; then
+    chgrp wheel /etc/blanc-fold.conf 2>/dev/null || true
+    chmod 664 /etc/blanc-fold.conf 2>/dev/null || true
+fi
+
+# Require binderfs kernel support before running waydroid init
+if ! grep -qw binder /proc/filesystems 2>/dev/null && [[ ! -d /dev/binderfs ]]; then
+    echo "robot-waydroid-configure: binderfs not present in running kernel; deferring Waydroid init until reboot onto linux-moto-blanc >= -8." >&2
+    exit 0
+fi
+
+if [[ ! -f "${IMAGES_DIR}/system.img" || ! -f "${IMAGES_DIR}/vendor.img" ]]; then
+    echo "robot-waydroid-configure: LineageOS images not found under ${IMAGES_DIR}; skipping." >&2
+    exit 0
+fi
+
+if ! command -v waydroid >/dev/null 2>&1; then
+    echo "robot-waydroid-configure: waydroid binary not installed; skipping." >&2
+    exit 0
+fi
+
+lxc_status() {
+    if [[ -d "${LXC_DIR}/waydroid" ]] && command -v lxc-info >/dev/null 2>&1; then
+        local st
+        st="$(lxc-info -P "${LXC_DIR}" -n waydroid -sH 2>/dev/null | tr -d '\r\n' || true)"
+        if [[ -n "${st}" ]]; then
+            echo "${st}"
+            return 0
+        fi
+    fi
+    echo "STOPPED"
+}
+
+rootfs_has_mounts() {
+    [[ -d "${ROOTFS_DIR}" ]] || return 1
+    python3 - "${ROOTFS_DIR}" <<'PY_CHECK_MNT'
+import os, sys
+prefix = os.path.realpath(sys.argv[1])
+with open("/proc/mounts", "r", encoding="utf-8") as f:
+    for line in f:
+        parts = line.split()
+        if len(parts) >= 2 and (parts[1] == prefix or parts[1].startswith(prefix + "/")):
+            sys.exit(0)
+sys.exit(1)
+PY_CHECK_MNT
+}
+
+unmount_rootfs_fallback() {
+    [[ -d "${ROOTFS_DIR}" ]] || return 0
+    python3 - "${ROOTFS_DIR}" <<'PY_UMOUNT'
+import os, subprocess, sys
+
+prefix = os.path.realpath(sys.argv[1])
+mounts = []
+with open("/proc/mounts", "r", encoding="utf-8") as f:
+    for line in f:
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        mp = parts[1]
+        if mp == prefix or mp.startswith(prefix + "/"):
+            deleted = r"\040(deleted)"
+            if mp.endswith(deleted):
+                mp = mp[:-len(deleted)]
+            mounts.append(mp)
+for mp in sorted(mounts, reverse=True):
+    subprocess.run(["umount", mp], check=False)
+PY_UMOUNT
+}
+
+sync_blanc_props_to_cfg() {
+    [[ -f "${WAYDROID_CFG}" && -f "${BLANC_PROP}" ]] || return 0
+    python3 - "${WAYDROID_CFG}" "${BLANC_PROP}" <<'PY_CFG'
+import configparser, os, sys
+
+cfg_path, overlay_path = sys.argv[1], sys.argv[2]
+cfg = configparser.ConfigParser()
+cfg.read(cfg_path, encoding="utf-8")
+if "properties" not in cfg:
+    cfg["properties"] = {}
+
+changed = False
+with open(overlay_path, "r", encoding="utf-8") as f:
+    for raw in f:
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k, v = k.strip(), v.strip()
+        if cfg["properties"].get(k) != v:
+            cfg["properties"][k] = v
+            changed = True
+
+if changed:
+    tmp = cfg_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        cfg.write(f)
+    os.replace(tmp, cfg_path)
+PY_CFG
+}
+
+apply_blanc_config() {
+    # 1. Ensure LXC config includes robot-linux-bridge sockets, /metadata, USB/NFC/Iris & rmnet0
+    if [[ -f "${LXC_CFG}" && -f "${BRIDGE_LXC}" ]]; then
+        local include_line="lxc.include = ${BRIDGE_LXC}"
+        if ! grep -Fqx "${include_line}" "${LXC_CFG}"; then
+            printf '\n# Robot Shell mainline Linux bridge\n%s\n' "${include_line}" >> "${LXC_CFG}"
+        fi
+    fi
+
+    # 2. Persist blanc properties in waydroid.cfg [properties] so even manual `waydroid init/upgrade` keeps them
+    sync_blanc_props_to_cfg
+
+    # 3. Merge blanc hardware & SurfaceFlinger properties into waydroid_base.prop idempotently
+    if [[ -f "${BASE_PROP}" && -f "${BLANC_PROP}" ]]; then
+        python3 - "${BASE_PROP}" "${BLANC_PROP}" <<'PY_MERGE'
+import os, sys
+
+base_path, overlay_path = sys.argv[1], sys.argv[2]
+with open(base_path, "r", encoding="utf-8") as f:
+    base_lines = f.read().splitlines()
+
+updates = {}
+with open(overlay_path, "r", encoding="utf-8") as f:
+    for raw in f:
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        updates[k.strip()] = v.strip()
+
+seen = set()
+out = []
+for line in base_lines:
+    stripped = line.strip()
+    if stripped and not stripped.startswith("#") and "=" in stripped:
+        k = stripped.split("=", 1)[0].strip()
+        if k in updates:
+            out.append(f"{k}={updates[k]}")
+            seen.add(k)
+            continue
+    out.append(line)
+
+for k, v in updates.items():
+    if k not in seen:
+        out.append(f"{k}={v}")
+
+tmp = base_path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    f.write("\n".join(out) + "\n")
+os.replace(tmp, base_path)
+PY_MERGE
+    fi
+}
+
+verify_blanc_config() {
+    if [[ -f "${BRIDGE_LXC}" ]]; then
+        if [[ ! -f "${LXC_CFG}" ]] || ! grep -Fqx "lxc.include = ${BRIDGE_LXC}" "${LXC_CFG}"; then
+            echo "robot-waydroid-configure: ERROR: ${LXC_CFG} missing 'lxc.include = ${BRIDGE_LXC}'" >&2
+            return 1
+        fi
+    fi
+
+    if [[ -f "${BLANC_PROP}" ]]; then
+        if [[ ! -f "${BASE_PROP}" ]]; then
+            echo "robot-waydroid-configure: ERROR: ${BASE_PROP} missing after waydroid init" >&2
+            return 1
+        fi
+        python3 - "${BASE_PROP}" "${BLANC_PROP}" <<'PY_VERIFY'
+import sys
+
+base_path, overlay_path = sys.argv[1], sys.argv[2]
+actual = {}
+with open(base_path, "r", encoding="utf-8") as f:
+    for raw in f:
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        actual[k.strip()] = v.strip()
+
+missing = []
+with open(overlay_path, "r", encoding="utf-8") as f:
+    for raw in f:
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k, v = k.strip(), v.strip()
+        if actual.get(k) != v:
+            missing.append(f"{k}={v} (got {actual.get(k)!r})")
+
+if missing:
+    sys.stderr.write("robot-waydroid-configure: ERROR: waydroid_base.prop verification failed: " + ", ".join(missing) + "\n")
+    sys.exit(1)
+PY_VERIFY
+    fi
+}
+
+stop_container_and_save_session() {
+    local status
+    status="$(lxc_status)"
+
+    if [[ -z "${SAVED_SESSION_FILE}" ]]; then
+        SAVED_SESSION_FILE="$(mktemp /run/robot-waydroid-session.XXXXXX.json)"
+        chmod 600 "${SAVED_SESSION_FILE}"
+    fi
+
+    # Query id.waydro.Container via D-Bus to save any active user session and stop
+    # the container cleanly with quit_session=False (keeping waydroid show-full-ui alive).
+    python3 - "${SAVED_SESSION_FILE}" "${status}" <<'PY_STOP' || true
+import json, os, sys
+
+save_path, cur_status = sys.argv[1], sys.argv[2]
+try:
+    import dbus
+except Exception as e:
+    sys.stderr.write(f"robot-waydroid-configure: python-dbus unavailable ({e}); using lxc fallback.\n")
+    sys.exit(0)
+
+try:
+    bus = dbus.SystemBus()
+    obj = bus.get_object("id.waydro.Container", "/ContainerManager")
+    cm = dbus.Interface(obj, "id.waydro.ContainerManager")
+except dbus.DBusException:
+    # waydroid-container.service is not active (e.g. early boot)
+    sys.exit(0)
+
+sess = {}
+state = cur_status
+try:
+    raw = cm.GetSession(timeout=15)
+    sess = {str(k): str(v) for k, v in raw.items()}
+    state = sess.pop("state", cur_status)
+except dbus.DBusException as e:
+    sys.stderr.write(f"robot-waydroid-configure: GetSession failed ({e}); continuing.\n")
+
+if sess.get("user_id") and sess.get("wayland_display"):
+    with open(save_path, "w", encoding="utf-8") as f:
+        json.dump(sess, f)
+
+if state != "STOPPED" or cur_status != "STOPPED" or sess:
+    sys.stdout.write("robot-waydroid-configure: stopping Waydroid container before image update (preserving active session)...\n")
+    sys.stdout.flush()
+    try:
+        cm.Stop(False, timeout=60)
+    except dbus.DBusException as e:
+        sys.stderr.write(f"robot-waydroid-configure: D-Bus Stop(False) failed ({e}); falling back to lxc-stop.\n")
+PY_STOP
+
+    # Guarantee container is completely STOPPED so `waydroid init` will never auto-restart it
+    local i
+    for i in $(seq 1 25); do
+        status="$(lxc_status)"
+        [[ "${status}" == "STOPPED" ]] && break
+        sleep 0.2
+    done
+
+    status="$(lxc_status)"
+    if [[ "${status}" == "FROZEN" ]] && command -v lxc-unfreeze >/dev/null 2>&1; then
+        lxc-unfreeze -P "${LXC_DIR}" -n waydroid 2>/dev/null || true
+    fi
+    if [[ "$(lxc_status)" != "STOPPED" ]] && command -v lxc-stop >/dev/null 2>&1; then
+        echo "robot-waydroid-configure: forcing LXC container stop before waydroid init..."
+        lxc-stop -P "${LXC_DIR}" -n waydroid -k 2>/dev/null || true
+        for i in $(seq 1 50); do
+            [[ "$(lxc_status)" == "STOPPED" ]] && break
+            sleep 0.2
+        done
+    fi
+
+    if [[ "$(lxc_status)" != "STOPPED" ]]; then
+        echo "robot-waydroid-configure: ERROR: Waydroid container failed to stop (state=$(lxc_status)); aborting to prevent broken restart." >&2
+        return 1
+    fi
+
+    if rootfs_has_mounts; then
+        echo "robot-waydroid-configure: unmounting residual mounts under ${ROOTFS_DIR}..."
+        unmount_rootfs_fallback
+    fi
+}
+
+clear_package_cache() {
+    # Clear stale PackageManager parsed-manifest cache on LineageOS image upgrades so newly
+    # enabled hardware features (e.g. persistentWhenFeatureAvailable="android.hardware.nfc.any")
+    # are re-evaluated cleanly on cold boot without wiping user data.
+    python3 - "${WAYDROID_DIR}" "${WAYDROID_CFG}" "${SAVED_SESSION_FILE}" <<'PY_CACHE'
+import glob, json, os, shutil, sys
+
+waydroid_dir, cfg_path, sess_path = sys.argv[1], sys.argv[2], sys.argv[3]
+candidates = [os.path.join(waydroid_dir, "data", "system", "package_cache")]
+candidates.extend(glob.glob("/home/*/.local/share/waydroid/data/system/package_cache"))
+
+if os.path.isfile(cfg_path):
+    with open(cfg_path, "r", encoding="utf-8") as f:
+        for raw in f:
+            line = raw.strip()
+            if line.startswith("user_data") and "=" in line:
+                val = line.split("=", 1)[1].strip()
+                if val:
+                    candidates.append(os.path.join(val, "system", "package_cache"))
+
+if sess_path and os.path.isfile(sess_path) and os.path.getsize(sess_path) > 0:
+    try:
+        sess = json.load(open(sess_path, "r", encoding="utf-8"))
+        wdata = sess.get("waydroid_data", "").strip()
+        if wdata:
+            candidates.append(os.path.join(wdata, "system", "package_cache"))
+    except Exception:
+        pass
+
+seen = set()
+for d in candidates:
+    if not os.path.isdir(d):
+        continue
+    real = os.path.realpath(d)
+    if real in seen:
+        continue
+    seen.add(real)
+    print(f"robot-waydroid-configure: clearing stale Android package_cache ({real})...")
+    for entry in os.listdir(real):
+        target = os.path.join(real, entry)
+        if os.path.isdir(target) and not os.path.islink(target):
+            shutil.rmtree(target)
+        else:
+            os.unlink(target)
+PY_CACHE
+}
+
+restart_saved_session() {
+    [[ "${NO_RESTART}" -eq 0 ]] || return 0
+    [[ -n "${SAVED_SESSION_FILE}" && -s "${SAVED_SESSION_FILE}" ]] || return 0
+
+    python3 - "${SAVED_SESSION_FILE}" <<'PY_START'
+import json, os, sys
+
+save_path = sys.argv[1]
+with open(save_path, "r", encoding="utf-8") as f:
+    sess = json.load(f)
+
+if not sess.get("user_id") or not sess.get("wayland_display"):
+    sys.exit(0)
+
+pid = sess.get("pid", "")
+if pid and not os.path.isdir(f"/proc/{pid}"):
+    print(f"robot-waydroid-configure: saved session pid {pid} is no longer running; skipping container restart.")
+    sys.exit(0)
+
+wl_disp = sess["wayland_display"]
+if os.path.isabs(wl_disp):
+    wl_sock = wl_disp
+else:
+    xdg_dir = sess.get("xdg_runtime_dir", "")
+    wl_sock = os.path.join(xdg_dir, wl_disp) if xdg_dir and xdg_dir != "None" else ""
+
+if not wl_sock or not os.path.exists(wl_sock):
+    print(f"robot-waydroid-configure: Wayland socket '{wl_sock}' unavailable; skipping container restart.")
+    sys.exit(0)
+
+import dbus
+bus = dbus.SystemBus()
+obj = bus.get_object("id.waydro.Container", "/ContainerManager")
+cm = dbus.Interface(obj, "id.waydro.ContainerManager")
+
+print("robot-waydroid-configure: starting Waydroid container with updated images and blanc configuration...")
+sys.stdout.flush()
+cm.Start(dbus.Dictionary(sess, signature="ss"), timeout=60)
+print("robot-waydroid-configure: Waydroid container started cleanly.")
+PY_START
+}
+
+# Build combined image stamp (version file + system.img/vendor.img size & mtime)
+# so both pacman upgrades and manual image replacements trigger clean re-init.
+STAMP_TMP="$(mktemp /run/robot-lineage-stamp.XXXXXX)"
+{
+    if [[ -f "${STAMP_SRC}" ]]; then
+        cat "${STAMP_SRC}"
+    fi
+    stat -L -c 'img=%n size=%s mtime=%Y' "${IMAGES_DIR}/system.img" "${IMAGES_DIR}/vendor.img"
+} > "${STAMP_TMP}"
+
+NEED_INIT=0
+if [[ "${FORCE_INIT}" -eq 1 ]]; then
+    NEED_INIT=1
+elif [[ ! -f "${WAYDROID_CFG}" || ! -f "${LXC_CFG}" ]]; then
+    NEED_INIT=1
+elif [[ ! -f "${STAMP_DST}" ]] || ! cmp -s "${STAMP_TMP}" "${STAMP_DST}"; then
+    NEED_INIT=1
+fi
+
+if [[ "${NEED_INIT}" -eq 1 ]]; then
+    # Step 1: Stop any running/frozen container BEFORE `waydroid init` so upstream
+    # `initializer.py` cannot prematurely restart it before blanc config is applied.
+    stop_container_and_save_session
+
+    # Pre-sync blanc properties into waydroid.cfg [properties] if config already exists
+    sync_blanc_props_to_cfg
+
+    # Step 2: Re-initialize Waydroid while container is guaranteed STOPPED
+    echo "robot-waydroid-configure: initializing Waydroid from ${IMAGES_DIR}..."
+    waydroid init -i "${IMAGES_DIR}" -f
+
+    # Defensive guard: ensure container is still STOPPED before patching/cache-clear
+    if [[ "$(lxc_status)" != "STOPPED" ]]; then
+        echo "robot-waydroid-configure: WARNING: container started unexpectedly during waydroid init; stopping before applying blanc config..." >&2
+        stop_container_and_save_session
+    fi
+
+    # Step 3: Clear stale Android PackageManager cache safely while STOPPED
+    clear_package_cache
+
+    # Step 4: Re-apply & verify blanc LXC include + properties BEFORE starting container
+    apply_blanc_config
+    verify_blanc_config
+
+    # Step 5: Record stamp atomically only after init + config verification succeeded
+    install -m 644 "${STAMP_TMP}" "${STAMP_DST}.tmp"
+    mv -f "${STAMP_DST}.tmp" "${STAMP_DST}"
+
+    # Step 6: Restart the active session cleanly with the fully configured images
+    restart_saved_session
+else
+    # Fast idempotent config sync (no container disruption on normal boot/re-runs)
+    apply_blanc_config
+fi

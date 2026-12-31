@@ -1,0 +1,12 @@
+post_install() {
+    cat <<'EOF'
+==> Robot Shell v1.0.0 (Original LineageOS 23.2 on Mainline Wayland) installed.
+    To enable on boot (requires linux-moto-blanc >= 7.4.0.20261221-8 with binderfs):
+      sudo systemctl enable robot-waydroid-init.service waydroid-container.service robot-dm.service
+      sudo systemctl reboot
+EOF
+}
+
+post_upgrade() {
+    post_install
+}
